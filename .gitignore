@@ -21,3 +21,4 @@ tools/dtk
 __pycache__/
 .DS_Store
 panic.txt
+ps4/sce_module/*.sprx

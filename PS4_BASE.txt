@@ -1,0 +1,1 @@
+9e93f1bb7cc4a370af53c895e971fdcab55ed3fc Clip at GX's near plane as measured on hardware, as Dolphin does

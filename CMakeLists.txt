@@ -4,8 +4,24 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
 
-# Everything that is not specific to F-Zero GX lives in gcn-recomp (a submodule): the
-# recompiler, the GameCube runtime, the renderer and the frontends. See its README.
+if(PS4)
+  set(GCN_BENCH_ONLY ON CACHE BOOL "" FORCE)
+  set(GCN_GL_ES ON CACHE BOOL "" FORCE)
+  set(GDIFFUSER_PS4_DIR "$ENV{HOME}/gdiffuserps4" CACHE PATH "Path to gdiffuserps4 repo")
+  # Remove libdolphinps4_rt.a from standard libs so ps4-love-style's ps4_runtime.cpp provides the heap/wrappers
+  string(REPLACE "${PS4_SYSROOT}/lib/libdolphinps4_rt.a" "" CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES}")
+  string(REPLACE "${PS4_SYSROOT}/lib/libdolphinps4_rt.a" "" CMAKE_CXX_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES}")
+  include(${GDIFFUSER_PS4_DIR}/toolchain/ps4-love-style.cmake)
+  # ps4-dolphin links via clang++ driver, so wrap flags need -Wl,
+  foreach(fn malloc free calloc realloc memalign __memalign pthread_once mmap clock_gettime)
+    string(REPLACE " --wrap=${fn}" " -Wl,--wrap=${fn}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+  endforeach()
+  string(REGEX REPLACE "-Wl,--script,[^ ]+" "-Wl,--script,${PS4_LINK_SCRIPT}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+  string(REPLACE " --script ${PS4_LINK_SCRIPT}" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+  # Keep -lkernel before -lc so kernel symbols win
+  string(REPLACE " -lSceNet" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+endif()
+
 add_subdirectory(gcn-recomp)
 gcn_enable_languages()
 
@@ -18,21 +34,68 @@ gcn_add_game(
   SYMBOLS ${CMAKE_SOURCE_DIR}/analysis/symbols.txt
   TABLES ${CMAKE_SOURCE_DIR}/recomp
   FPS 60
-  # The shader keys a play-through uses, compiled on a fresh install before the game starts:
-  # made by gcn-recomp/tools/shader_keys from the Vision Pro's cache (docs/dev/vr.md).
   SHADER_KEYS ${CMAKE_SOURCE_DIR}/src/shader_keys.bin
-  # Most of the game is in relocatable modules: the mode modules on the disc, and the main
-  # one, fze.main, which the game assembles in memory at boot; the first build takes it
-  # from the running game (gcn-recomp/docs/rels.md).
   RELS fze.car_colchg.rel fze.customize.rel fze.interview.rel fze.movie.rel fze.movie_module.rel
        fze.option.rel fze.pilotpoint.rel fze.profile.rel fze.replay.rel fze.sample.rel fze.sel.rel
        fze.story.rel fze.title.rel fze.winning.rel
   REL_RUNTIME fze.main
   REL_SYMBOLS ${CMAKE_SOURCE_DIR}/analysis/rels
-  # The game's half of the headset and the motion rig: when to be in stereo, its own
-  # first-person camera, and the machine's motion (docs/dev/vr.md).
   SOURCES ${CMAKE_SOURCE_DIR}/src/race.cpp ${CMAKE_SOURCE_DIR}/src/vr_fzerogx.cpp ${CMAKE_SOURCE_DIR}/src/motion.cpp
-  # The headset app and its harness, on an Android build.
   ANDROID_PACKAGE com.ethannicholas.fzerogx
-  # The Vision Pro app, on a visionOS build: see build-visionos.sh.
   VISIONOS_BUNDLE_ID com.ethannicholas.fzerogx)
+
+if(PS4 AND GCN_HAVE_GAME_ISO)
+  set(_ps4_core_sources ${GCN_CORE_SOURCES})
+  list(REMOVE_ITEM _ps4_core_sources ${GCN_RT}/audio_stub.cpp)
+
+  set(_ps4_rt_sources ${PS4_RUNTIME_SOURCES})
+  list(FILTER _ps4_rt_sources EXCLUDE REGEX "ps4_sampler\\.cpp$")
+  set_source_files_properties(${_ps4_rt_sources} PROPERTIES
+    COMPILE_DEFINITIONS "_ORBIS_LIBKERNEL_H_")
+
+  add_executable(fzerogx
+    ${_ps4_core_sources}
+    ${GCN_AUDIO_SOURCES}
+    ${GCN_RENDER_SOURCES}
+    ${GCN_GLAD_SOURCE}
+    ${_ps4_rt_sources}
+    ${CMAKE_SOURCE_DIR}/src/race.cpp
+    ${CMAKE_SOURCE_DIR}/src/vr_fzerogx.cpp
+    ${CMAKE_SOURCE_DIR}/src/motion.cpp
+    ${CMAKE_BINARY_DIR}/shader_keys.cpp
+    ${CMAKE_SOURCE_DIR}/ps4/ps4_main.cpp
+    ${CMAKE_SOURCE_DIR}/ps4/audio_ps4.cpp)
+
+  set_target_properties(fzerogx PROPERTIES C_STANDARD 11 CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(fzerogx PRIVATE
+    ${GCN_RT}
+    ${GCN_GEN_DIR}
+    ${GCN_GLAD_INCLUDE_DIR}
+    ${GDIFFUSER_PS4_DIR}/port)
+
+  target_compile_definitions(fzerogx PRIVATE
+    ${GCN_GAME_DEFS}
+    GCN_GL_ES
+    GCN_GL_ES30
+    GCN_MEM_BASE=0x2000000000ULL)
+  target_compile_definitions(game_recomp PRIVATE
+    GCN_MEM_BASE=0x2000000000ULL)
+
+  set_target_properties(game_recomp fzerogx PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+  target_compile_options(fzerogx PRIVATE ${GCN_RUNTIME_WARNINGS} -fPIE -fomit-frame-pointer -O3 -flto=thin -ffp-contract=fast -fno-math-errno -fno-trapping-math)
+  target_compile_options(game_recomp PRIVATE -fPIE -fomit-frame-pointer -O3 -flto=thin -ffp-contract=fast -fno-math-errno -fno-trapping-math)
+  target_link_options(fzerogx PRIVATE -flto=thin)
+  target_link_options(fzerogx PRIVATE -Wl,-z,relro,-z,now)
+
+
+  target_link_libraries(fzerogx PRIVATE
+    game_recomp
+    -lScePad
+    -lSceAudioOut
+    -lSceSystemService
+    -lSceUserService
+    -lSceSysmodule
+    -lSceNet)
+
+  ps4_add_eboot(fzerogx)
+endif()
