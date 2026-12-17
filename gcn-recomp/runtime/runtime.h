@@ -8,6 +8,27 @@
 #include <string>
 #include <functional>
 
+// PS4 profiler: what the game thread is doing besides running game code, so the sampler
+// (cpu.cpp) can split its time. Saved and restored, so the states nest.
+enum ProfState : uint32_t { kProfGame = 0, kProfGfxWait = 1, kProfIrq = 2, kProfMmio = 3, kProfPipe = 4,
+                            kProfSleep = 5, kProfEvents = 6, kProfStates = 7 };
+void gcn_watch_dma(uint32_t addr, uint32_t len, const char* what, uint32_t src);  // cpu.cpp
+#ifdef __PS4__
+void clock_set_pace_slack_ms(int ms);  // cpu.cpp
+void clock_set_ticks_per_edge(int t);  // cpu.cpp
+void gcn_watch_set(uint32_t addr, uint32_t len);  // cpu.cpp, diagnostics
+extern "C" volatile uint32_t g_prof_state;
+extern CPU* volatile g_prof_cpu;   // the guest CPU running now, for the caller of a sample
+struct ProfScope {
+    uint32_t prev;
+    explicit ProfScope(uint32_t s) : prev(g_prof_state) { g_prof_state = s; }
+    ~ProfScope() { g_prof_state = prev; }
+};
+#define PROF_SCOPE(s) ProfScope _prof_scope(s)
+#else
+#define PROF_SCOPE(s) ((void)0)
+#endif
+
 // ---- logging ----
 enum LogCat { LOG_CPU, LOG_OS, LOG_HW, LOG_DVD, LOG_GX, LOG_VI, LOG_SI, LOG_EXI, LOG_DSP, LOG_AI, LOG_THREAD, LOG_COUNT };
 extern bool g_log_enabled[LOG_COUNT];

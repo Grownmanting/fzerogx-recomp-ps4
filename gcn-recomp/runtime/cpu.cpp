@@ -1,3 +1,4 @@
+#include <string>
 #include <unordered_map>
 // Memory, CPU helper routines, timing and event scheduling.
 #include "runtime.h"
@@ -323,7 +324,7 @@ extern "C" void hle_mtspr(CPU* c, uint32_t spr, uint32_t v) {
             if (len == 0) len = 128;
             uint32_t mem = dmau & ~0x1Fu, lc = v & ~0x1Fu;
             if (v & 0x10) memcpy(HOST_W(lc), HOST(mem), len * 32);   // load: mem -> LC
-            else { memcpy(HOST_W(mem), HOST(lc), len * 32); debug_guard_dma("locked-cache DMA", mem, len * 32); debug_guest_check("after locked-cache DMA"); }  // store: LC -> mem
+            else { gcn_watch_dma(mem, len * 32, "locked-cache DMA", lc); memcpy(HOST_W(mem), HOST(lc), len * 32); debug_guard_dma("locked-cache DMA", mem, len * 32); debug_guest_check("after locked-cache DMA"); }  // store: LC -> mem
             spr_ref(c, spr) &= ~2u;
         }
         return;
@@ -371,6 +372,126 @@ static inline double dequant(uint32_t type, int scale, uint32_t ea, int idx) {
     case 7: return (double)((float)(int16_t)LD16(ea + idx * 2) * s);
     default: return LDF32(ea + idx * 4);
     }
+}
+
+// PS4 diagnostics: who writes a watched range of guest memory (tuning.txt watch=). Guest
+// stores are counted only in a GCN_PS4_WATCH=1 build (recomp.h); DMA into the range --
+// disc reads, ARAM, the locked cache -- in any build. Logged every 5 s while it happens.
+extern "C" uint32_t g_watch_lo = 0, g_watch_len = 0;
+#ifdef __PS4__
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
+#endif
+static std::mutex g_watch_mutex;
+static std::unordered_map<uint64_t, uint32_t> g_watch_cpu;   // (caller << 32 | function) -> stores
+static std::unordered_map<std::string, uint32_t> g_watch_dma; // source -> transfers
+static std::chrono::steady_clock::time_point g_watch_last;
+static void watch_report_locked() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_watch_last < std::chrono::seconds(5)) return;
+    g_watch_last = now;
+    char buf[220];
+    snprintf(buf, sizeof(buf), "[watch] writes to %08X..%08X in the last 5 s:", 0x80000000u | g_watch_lo, 0x80000000u | (g_watch_lo + g_watch_len));
+#ifdef __PS4__
+    if (ps4_boot_trace) ps4_boot_trace(buf);
+#endif
+    std::vector<std::pair<uint32_t, uint64_t>> v;
+    for (auto& kv : g_watch_cpu) v.push_back({kv.second, kv.first});
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < v.size() && i < 8; i++) {
+        const uint32_t fn = (uint32_t)v[i].second, caller = (uint32_t)(v[i].second >> 32);
+        snprintf(buf, sizeof(buf), "[watch]   cpu: %u stores by %08X %s <- %08X %s", v[i].first, fn, fn ? func_name(fn) : "?",
+                 caller, caller ? func_name(caller) : "-");
+#ifdef __PS4__
+        if (ps4_boot_trace) ps4_boot_trace(buf);
+#endif
+    }
+    for (auto& kv : g_watch_dma) {
+        snprintf(buf, sizeof(buf), "[watch]   dma: %u by %s", kv.second, kv.first.c_str());
+#ifdef __PS4__
+        if (ps4_boot_trace) ps4_boot_trace(buf);
+#endif
+    }
+    g_watch_cpu.clear();
+    g_watch_dma.clear();
+}
+void gcn_watch_set(uint32_t addr, uint32_t len) { g_watch_lo = addr & 0x03FFFFFFu; g_watch_len = len; }
+extern "C" void gcn_watch_store(uint32_t) {
+    uint32_t fn = 0, caller = 0;
+#if defined(__PS4__) && GCN_PS4_PROF   // who stored is known only with the profiler on
+    fn = g_prof_pc;
+    if (CPU* cpu = g_prof_cpu) {
+        const uint32_t d = cpu->pdepth;
+        if (d >= 2 && d - 2 < GCN_PROF_DEPTH) caller = cpu->pstack[d - 2];
+    }
+#endif
+    std::lock_guard<std::mutex> lk(g_watch_mutex);
+    g_watch_cpu[((uint64_t)caller << 32) | fn]++;
+    watch_report_locked();
+}
+void gcn_watch_dma(uint32_t addr, uint32_t len, const char* what, uint32_t src) {
+    if (!g_watch_len) return;
+    const uint32_t a = addr & 0x03FFFFFFu;
+    if (a >= g_watch_lo + g_watch_len || a + len <= g_watch_lo) return;
+    char key[64];
+    snprintf(key, sizeof(key), "%s (from %08X, %u bytes)", what, src, len);
+    std::lock_guard<std::mutex> lk(g_watch_mutex);
+    g_watch_dma[key]++;
+    watch_report_locked();
+}
+
+// The out-of-line halves of the guest memory helpers in recomp.h: everything that is not
+// cached RAM or the locked cache.
+extern "C" uint32_t gcn_ld32_slow(uint32_t a) {
+    if (IS_MMIO(a)) return mmio_read32(a);
+    uint32_t v; memcpy(&v, HOST(a), 4); return GCN_BSWAP32(v);
+}
+extern "C" uint32_t gcn_ld16_slow(uint32_t a) {
+    if (IS_MMIO(a)) return mmio_read16(a);
+    uint16_t v; memcpy(&v, HOST(a), 2); return GCN_BSWAP16(v);
+}
+extern "C" uint32_t gcn_ld8_slow(uint32_t a) {
+    if (IS_MMIO(a)) return mmio_read8(a);
+    return *HOST(a);
+}
+extern "C" uint64_t gcn_ld64_slow(uint32_t a) {
+    if (IS_MMIO(a)) return ((uint64_t)mmio_read32(a) << 32) | mmio_read32(a + 4);
+    uint64_t v; memcpy(&v, HOST(a), 8); return GCN_BSWAP64(v);
+}
+extern "C" void gcn_st32_slow(uint32_t a, uint32_t v) {
+    GCN_WATCHED(a);
+    if (IS_MMIO(a)) { mmio_write32(a, v); return; }
+    v = GCN_BSWAP32(v); memcpy(HOST_W(a), &v, 4);
+}
+extern "C" void gcn_st16_slow(uint32_t a, uint32_t v) {
+    GCN_WATCHED(a);
+    if (IS_MMIO(a)) { mmio_write16(a, (uint16_t)v); return; }
+    uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(HOST_W(a), &h, 2);
+}
+extern "C" void gcn_st8_slow(uint32_t a, uint32_t v) {
+    GCN_WATCHED(a);
+    if (IS_MMIO(a)) { mmio_write8(a, (uint8_t)v); return; }
+    *HOST_W(a) = (uint8_t)v;
+}
+extern "C" void gcn_st64_slow(uint32_t a, uint64_t v) {
+    GCN_WATCHED(a);
+    if (IS_MMIO(a)) { mmio_write32(a, (uint32_t)(v >> 32)); mmio_write32(a + 4, (uint32_t)v); return; }
+    v = GCN_BSWAP64(v); memcpy(HOST_W(a), &v, 8);
+}
+extern "C" void psq_load_slow(CPU* c, uint32_t ea, int frd, int w, int gqr) {
+    if (((c->gqr[gqr] >> 16) & 7) < 4) {
+        c->f[frd].d = LDF32(ea);
+        c->ps1[frd] = w ? 1.0 : LDF32(ea + 4);
+        return;
+    }
+    psq_load_quantised(c, ea, frd, w, gqr);
+}
+extern "C" void psq_store_slow(CPU* c, uint32_t ea, int frs, int w, int gqr) {
+    if ((c->gqr[gqr] & 7) < 4) {
+        STF32(ea, c->f[frs].d);
+        if (!w) STF32(ea + 4, c->ps1[frs]);
+        return;
+    }
+    psq_store_quantised(c, ea, frs, w, gqr);
 }
 
 extern "C" void psq_load_quantised(CPU* c, uint32_t ea, int frd, int w, int gqr) {
@@ -452,6 +573,9 @@ bool clock_is_virtual() { return g_virtual_clock; }
 void clock_set_scale(double s) { g_time_scale = s; }
 double clock_scale() { return g_time_scale; }
 static inline uint64_t virtual_ticks() { return g_vbase_ticks + (g_vcount - g_vbase_count) * g_ticks_per_edge; }
+// PS4 tuning (ticks_per_edge=): guest time per loop edge, set before the game starts.
+// The PS4 build uses 6; upstream uses 2.
+void clock_set_ticks_per_edge(int t) { if (t >= 1) g_ticks_per_edge = (uint64_t)t; }
 void clock_set_cpu_scale(double s) {
     if (s <= 0) return;
     g_vbase_ticks = virtual_ticks();
@@ -463,41 +587,77 @@ double clock_cpu_scale() { return (double)kTicksPerEdge / (double)g_ticks_per_ed
 
 #ifdef __PS4__
 extern "C" volatile uint32_t g_prof_pc = 0;
+// Set by the guest thread while it is blocked on the graphics threads (fifo.cpp), so the
+// sampler can tell waiting from working.
+extern "C" volatile uint32_t g_prof_state = 0;  // see ProfState in runtime.h
+CPU* volatile g_prof_cpu = nullptr;
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
+extern "C" int scePthreadSetaffinity(void* thread, uint64_t mask);
+extern "C" int scePthreadSetprio(void* thread, int prio);
+extern "C" void* scePthreadSelf(void);
 
+#if GCN_PS4_PROF
+// Samples the game thread every millisecond and, every 10 s, logs how its time splits
+// between game code and the runtime (waiting on graphics, interrupt and clock handling,
+// hardware register access, the GX command pipe), then the guest functions it spent the
+// most time in. "Self" time: a function's callees count for themselves. Runtime work is
+// listed under the guest function that asked for it.
 static void ps4_prof_sampler() {
-    std::unordered_map<uint32_t, uint32_t> counts;
-    counts.reserve(2048);
-    uint32_t ticks = 0;
+    // Off core 0, which the render loop holds at top priority: there the sampler only got
+    // to run while the renderer was idle, which skewed what it saw.
+    scePthreadSetaffinity(scePthreadSelf(), 0x3E);
+    scePthreadSetprio(scePthreadSelf(), 256);
+    static const char* const kNames[kProfStates] = {"game code", "waiting on graphics", "interrupts/clock",
+                                                    "hardware registers", "GX command pipe", "pacing sleep",
+                                                    "device events"};
+    static const int kShow[kProfStates] = {25, 0, 6, 8, 6, 4, 6};
+    // Game code by function; everything else by function and its caller, since the
+    // runtime's time is spent on behalf of a guest call site (a polling loop, say).
+    std::unordered_map<uint64_t, uint32_t> counts[kProfStates];
+    for (auto& m : counts) m.reserve(2048);
+    uint32_t ticks = 0, by_state[kProfStates] = {};
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        uint32_t pc = g_prof_pc;
-        if (pc) counts[pc]++;
-        if (++ticks >= 10000) {
-            ticks = 0;
-            uint64_t total = 0;
-            std::vector<std::pair<uint32_t, uint32_t>> items;
-            items.reserve(counts.size());
-            for (const auto& kv : counts) {
-                total += kv.second;
-                items.push_back({kv.second, kv.first});
-            }
-            counts.clear();
-            if (total > 100 && !items.empty()) {
-                std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                char buf[512];
-                int off = snprintf(buf, sizeof(buf), "[prof] top (%llu samples): ", (unsigned long long)total);
-                size_t lim = items.size() < 10 ? items.size() : 10;
-                for (size_t i = 0; i < lim && off < (int)sizeof(buf) - 48; i++) {
-                    double pct = (double)items[i].first * 100.0 / (double)total;
-                    const char* nm = func_name(items[i].second);
-                    off += snprintf(buf + off, sizeof(buf) - off, "%s(0x%08X)=%.1f%% ", nm, items[i].second, pct);
-                }
-                if (ps4_boot_trace) ps4_boot_trace(buf);
+        uint32_t st = g_prof_state;
+        if (st >= kProfStates) st = 0;
+        by_state[st]++;
+        const uint32_t pc = g_prof_pc;
+        uint32_t parent = 0;
+        if (st != kProfGame) {
+            if (CPU* cpu = g_prof_cpu) {
+                const uint32_t d = cpu->pdepth;
+                if (d >= 2 && d - 2 < GCN_PROF_DEPTH) parent = cpu->pstack[d - 2];
             }
         }
+        if (pc) counts[st][((uint64_t)parent << 32) | pc]++;
+        if (++ticks < 10000) continue;
+        char buf[256];
+        int off = snprintf(buf, sizeof(buf), "[prof] %u samples:", ticks);
+        for (int i = 0; i < kProfStates; i++)
+            off += snprintf(buf + off, sizeof(buf) - off, "%s %s %.1f%%", i ? "," : "", kNames[i], by_state[i] * 100.0 / ticks);
+        if (ps4_boot_trace) ps4_boot_trace(buf);
+        for (int st2 = 0; st2 < kProfStates; st2++) {
+            std::vector<std::pair<uint32_t, uint64_t>> items;
+            items.reserve(counts[st2].size());
+            for (const auto& kv : counts[st2]) items.push_back({kv.second, kv.first});
+            std::sort(items.begin(), items.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            for (int i = 0; i < kShow[st2] && i < (int)items.size(); i++) {
+                const uint32_t fpc = (uint32_t)items[i].second, fparent = (uint32_t)(items[i].second >> 32);
+                if (st2 == kProfGame)
+                    snprintf(buf, sizeof(buf), "[prof] %-19s %2d %5.1f%% %08X %s", kNames[st2], i + 1,
+                             items[i].first * 100.0 / ticks, fpc, func_name(fpc));
+                else
+                    snprintf(buf, sizeof(buf), "[prof] %-19s %2d %5.1f%% %08X %s <- %08X %s", kNames[st2], i + 1,
+                             items[i].first * 100.0 / ticks, fpc, func_name(fpc), fparent, fparent ? func_name(fparent) : "-");
+                if (ps4_boot_trace) ps4_boot_trace(buf);
+            }
+            counts[st2].clear();
+        }
+        ticks = 0;
+        for (auto& n : by_state) n = 0;
     }
 }
+#endif
 #endif
 
 void timing_init() {
@@ -510,7 +670,9 @@ void timing_init() {
     if (const char* e = getenv("GCN_CPU_SCALE")) clock_set_cpu_scale(atof(e));
     init_pow2_table();
     build_fn_table();
-
+#if defined(__PS4__) && GCN_PS4_PROF
+    std::thread(ps4_prof_sampler).detach();
+#endif
 }
 
 uint64_t host_ns() {
@@ -621,6 +783,13 @@ static void clock_jump(uint64_t edges) {
 // which is at least every SI poll (1/120 s). When the host falls behind, the shortfall is
 // caught up (above) or, under GCN_CATCHUP=0 or in a replay with no jump recorded here,
 // forgiven: the game then slows down instead of fast-forwarding later.
+#ifdef __PS4__
+// How far virtual time may run ahead of the wall clock before the guest sleeps (see
+// clock_pace). tuning.txt pace_slack_ms=0 restores the original pacing.
+static int64_t g_pace_slack_ns = 0;   // 20 ms let the music slow down
+void clock_set_pace_slack_ms(int ms) { g_pace_slack_ns = (int64_t)(ms < 0 ? 0 : ms) * 1000000; }
+#endif
+
 void clock_pace() {
     clock_log();
     if (!g_virtual_clock) return;
@@ -628,10 +797,31 @@ void clock_pace() {
     if (g_time_scale <= 0) return;
     int64_t virt_ns = (int64_t)((double)now_ticks() * (1e9 / TB_FREQ) / g_time_scale);
     int64_t ahead = virt_ns - (int64_t)host_ns() - g_pace_offset_ns;
+#ifdef __PS4__
+    // PS4: virtual time may run up to kAheadSlackNs ahead of the host before the guest
+    // sleeps. On a host slower than real time (a race on a PS4) the game still waits for
+    // each retrace, and the idle skip to it put virtual time ahead of the wall clock, so
+    // the guest slept up to a field a frame -- while the same frame had already needed a
+    // catch-up jump because the host was behind. Without sleeping, the next frame's work
+    // uses that lead up and the catch-up only makes good what is really missing, so over
+    // time virtual time still keeps to real time (and the sound with it), within the
+    // slack. A host faster than real time (a menu at 60) sleeps as before, a field later.
+    const int64_t kAheadSlackNs = g_pace_slack_ns;
+    if (ahead > kAheadSlackNs + 300000) {
+        ahead -= kAheadSlackNs;
+        if (ahead > 50000000) ahead = 50000000;
+        PROF_SCOPE(kProfSleep);
+        std::this_thread::sleep_for(std::chrono::nanoseconds(ahead));
+    } else if (ahead > 0) {
+        // within the slack: carry on
+    } else if
+#else
     if (ahead > 300000) {
         if (ahead > 50000000) ahead = 50000000;
         std::this_thread::sleep_for(std::chrono::nanoseconds(ahead));
-    } else if (ahead < -kForgiveNs) {
+    } else if
+#endif
+    (ahead < -kForgiveNs) {
         g_pace_offset_ns += ahead;  // too far behind: re-anchor
     } else if (ahead < -kCatchupNs && g_catchup && !input_replay_active()) {
         const double ticks = (double)-ahead * (TB_FREQ / 1e9) * g_time_scale;
@@ -675,6 +865,7 @@ void events_run_due() {
             fn = std::move(const_cast<Event&>(g_events.top()).fn);
             g_events.pop();
         }
+        PROF_SCOPE(kProfEvents);
         fn();
     }
 }

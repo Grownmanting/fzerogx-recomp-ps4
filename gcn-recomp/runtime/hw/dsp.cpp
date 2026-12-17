@@ -102,6 +102,7 @@ static void aram_dma() {
     const uint32_t moved = dma_fit(to_mram ? "ARAM->MRAM" : "MRAM->ARAM", g_ar_mm, len);
     if (to_mram) {
         const uint32_t real = std::min(moved, in_aram);
+        gcn_watch_dma(g_ar_mm, moved, "ARAM DMA", aram);
         if (real) memcpy(phys_ptr(g_ar_mm), g_aram + aram, real);
         if (moved > real) memset(phys_ptr(g_ar_mm) + real, 0, moved - real);
         debug_guard_dma("ARAM->MRAM DMA", g_ar_mm, moved);

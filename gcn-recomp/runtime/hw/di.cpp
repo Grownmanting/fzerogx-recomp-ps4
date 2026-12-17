@@ -1,4 +1,5 @@
 // DVD Interface: command execution against the ISO image, incl. audio stream commands.
+#include <mutex>
 #include "../runtime.h"
 #include "../platform.h"
 
@@ -24,6 +25,11 @@ struct CisoCacheEntry {
 };
 static std::vector<CisoCacheEntry> g_ciso_cache;
 static uint64_t g_ciso_use = 0;
+// The block cache is shared by every thread that reads the disc -- the game's DVD reads
+// on the guest thread and streamed audio (DTK) on the audio thread -- so it is used under
+// a lock. Without one, a read could be handed another thread's block, or one half
+// overwritten, and the game loaded corrupt data (seen as garbage on the countdown).
+static std::mutex g_ciso_mutex;
 
 bool iso_read(uint64_t offset, void* dst, uint32_t len) {
     if (!g_ciso_block) return plat_read_at(g_iso, offset, dst, len);
@@ -36,6 +42,7 @@ bool iso_read(uint64_t offset, void* dst, uint32_t len) {
         if (stored < 0) {
             memset(p, 0, n);
         } else {
+            std::lock_guard<std::mutex> lk(g_ciso_mutex);
             const size_t max_slots = std::max<size_t>(4, (64u * 1024u * 1024u) / g_ciso_block);
             if (g_ciso_cache.size() != max_slots) g_ciso_cache.resize(max_slots);
             CisoCacheEntry* hit = nullptr;
@@ -102,6 +109,7 @@ static void di_execute() {
         LOG(LOG_DVD, "read off=%09llX len=%X -> %08X", (unsigned long long)offset, len, g_dimar);
         const uint32_t fit = dma_fit("DVD", g_dimar, len);
         debug_guest_check("before DVD read");
+        gcn_watch_dma(g_dimar, fit, "DVD read", (uint32_t)(offset >> 5));
         if (fit && !iso_read(offset, phys_ptr(g_dimar), fit))
             LOG(LOG_DVD, "read past end of image");
         debug_guard_dma("DVD read", g_dimar, len);

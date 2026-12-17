@@ -95,6 +95,10 @@ struct StallTimer {
 // lag"). Off unless a game turns it on: what a game does with the value is the game's.
 // GCN_GX_TOKEN_LAG=0 or 1 overrides the game.
 void set_draw_sync_lag(bool on);
+// PS4: let a draw-done signal at once instead of waiting for the front end (fifo.cpp).
+void set_async_drawdone(bool on);
+// PS4: how many frames the guest may run ahead of the front end (fifo.cpp).
+void set_fe_max_frames(int n);
 
 // Texture copies a game's CPU reads. An EFB copy is made on the GPU and never reaches RAM,
 // which is all a game drawing with it needs; one that copies the frame out and then moves

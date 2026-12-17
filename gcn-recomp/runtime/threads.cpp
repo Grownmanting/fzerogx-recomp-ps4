@@ -171,13 +171,22 @@ static void wake(HostThread* h, Binding* b) {
 
 // Block the current host thread until someone hands us the baton. Returns the
 // binding we should resume at (or nullptr for a fresh start).
-struct RetiredThreadEx {};
+// A host thread whose guest thread is gone is recycled for the next new guest thread
+// (PS4). It is unwound back to the top of host_thread_main with a longjmp, as the
+// runtime's own context switches are, and not with a C++ exception: an exception has to
+// unwind through every recompiled C frame on the way, and when it did not make it -- or
+// when the thread was the boot thread, which has no handler -- it was "uncaught
+// exception RetiredThreadEx" and the game aborted (seen loading a race). The boot thread
+// is not recyclable and exits as upstream's retired threads always did.
+static thread_local jmp_buf t_recycle_jb;
+static thread_local bool t_recyclable = false;
 
 static Binding* wait_for_baton(HostThread* self) {
     std::unique_lock<std::mutex> lk(self->m);
     self->cv.wait(lk, [&] { return self->run || g_quit.load() || self->retired; });
     if (g_quit) { lk.unlock(); plat_thread_exit(); }
     if (self->retired) {
+        if (!t_recyclable) { lk.unlock(); plat_thread_exit(); }
         self->run = false;
         self->resume = nullptr;
         self->retired = false;
@@ -186,7 +195,7 @@ static Binding* wait_for_baton(HostThread* self) {
             std::lock_guard<std::mutex> flk(g_free_mutex);
             g_free_threads.push_back(self);
         }
-        throw RetiredThreadEx{};
+        GCN_LONGJMP(t_recycle_jb, 1);
     }
     return self->resume;
 }
@@ -209,6 +218,9 @@ static Binding* wait_for_baton(HostThread* self) {
     }
     wake(target, b);
     Binding* mine = wait_for_baton(self);
+#ifdef __PS4__
+    g_prof_cpu = &self->cpu;
+#endif
     if (g_switchlog) {
         g_switches++;
         g_switch_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_switch_t0).count();
@@ -246,26 +258,27 @@ static void retire(HostThread* h) {
 }
 
 static void* host_thread_main(void* arg) {
-    HostThread* self = (HostThread*)arg;
-    t_self = self;
+    t_self = (HostThread*)arg;
     plat_thread_role(ThreadRole::GuestMain, "guest");
-    for (;;) {
-        try {
-            Binding* b = wait_for_baton(self);
-            if (b) fatal("fresh host thread %d asked to resume a binding", self->id);
-            CPU* c = &self->cpu;
-            memset(c, 0, sizeof(CPU));
-            c->host = self;
-            uint32_t pc = mem_r32(self->start_ctx + CTX_SRR0);
-            context_to_cpu(c, self->start_ctx);
-            mem_w16(self->start_ctx + CTX_STATE, mem_r16(self->start_ctx + CTX_STATE) & ~OS_CONTEXT_STATE_EXC);
-            LOG(LOG_THREAD, "host thread %d starting guest context %08X at %08X", self->id, self->start_ctx, pc);
-            call_indirect(c, pc);
-            for (;;) call_indirect(c, c->lr);  // thread function returned: continue at LR (OSExitThread)
-        } catch (const RetiredThreadEx&) {
-            // Recycled HostThread: loop back and wait for next fresh guest context
-        }
-    }
+    // Recycled threads come back here (see wait_for_baton) and wait for the next guest
+    // thread to start. Nothing below keeps a local across the setjmp: all is read again.
+    GCN_SETJMP(t_recycle_jb);
+    t_recyclable = true;
+    HostThread* const self = t_self;
+    Binding* b = wait_for_baton(self);
+    if (b) fatal("fresh host thread %d asked to resume a binding", self->id);
+    CPU* c = &self->cpu;
+    memset(c, 0, sizeof(CPU));
+    c->host = self;
+#ifdef __PS4__
+    g_prof_cpu = c;
+#endif
+    uint32_t pc = mem_r32(self->start_ctx + CTX_SRR0);
+    context_to_cpu(c, self->start_ctx);
+    mem_w16(self->start_ctx + CTX_STATE, mem_r16(self->start_ctx + CTX_STATE) & ~OS_CONTEXT_STATE_EXC);
+    LOG(LOG_THREAD, "host thread %d starting guest context %08X at %08X", self->id, self->start_ctx, pc);
+    call_indirect(c, pc);
+    for (;;) call_indirect(c, c->lr);  // thread function returned: continue at LR (OSExitThread)
     return nullptr;
 }
 
@@ -373,8 +386,15 @@ static void irq_deliver(CPU* c, uint32_t exc) {
 extern "C" void irq_poll(CPU* c) {
     if (g_quit) plat_thread_exit();
     debug_guest_check("interrupt poll");
+#ifdef __PS4__
+    const uint32_t prof_prev = g_prof_state;
+    g_prof_state = kProfIrq;
+#endif
     clock_pace();
     events_run_due();
+#ifdef __PS4__
+    g_prof_state = prof_prev;
+#endif
     uint64_t now = now_ticks();
     // GCN_RESET_AFTER=<seconds>: the game resets the console (a restart) that far into
     // guest time, for trying a frontend's restart without playing to a reset.
@@ -413,6 +433,9 @@ void threads_start_boot(uint32_t entry) {
         plat_thread_role(ThreadRole::GuestMain, "guest");
         CPU* c = &self->cpu;
         c->msr = 0x00002032;  // FP, IR, DR, RI (EE off)
+#ifdef __PS4__
+        g_prof_cpu = c;
+#endif
         call_indirect(c, self->start_ctx);
         LOG(LOG_THREAD, "boot entry returned");
         return nullptr;

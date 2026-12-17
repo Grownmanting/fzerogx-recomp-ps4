@@ -12,6 +12,21 @@ constexpr int kMaxInternalScale = 8;
 // all before the game starts instead of at the moment each is first needed. Set before
 // render_init; nullptr (the default) builds every shader on first use.
 void render_set_shader_cache(const char* path);
+// PS4: how many shaders one session may compile before reusing the nearest compiled one
+// (Sony's compiler leaks and crashes past some number), and whether to call
+// glReleaseShaderCompiler after each compile, which may give back what it holds.
+void render_set_shader_limits(int cap, bool release_compiler);
+void render_set_coalesce(bool on);
+void render_set_ring_fence(bool on);
+void render_set_tex_reuse(bool on);
+void render_set_trace_efb(bool on);
+void render_set_hide_efbfmt(int fmt);
+void render_request_snap();
+void render_set_vbo_upload(int mode);
+void render_set_small_idx(bool on);
+void render_set_compile_restore(bool on);
+void render_set_pack_check(bool on);   // PS4 test (tuning pack_check)   // PS4 test (tuning compile_restore)   // PS4 test (tuning small_idx)   // PS4 test (tuning vbo_upload)   // PS4: L3+R3 snapshot of the next frame
+void render_set_tex_del_delay(uint32_t frames);   // PS4 test (tuning tex_del_delay)   // PS4 diagnostics (tuning hide_efbfmt)   // PS4 diagnostics (tuning trace_efb)
 void render_init(int internal_scale);
 
 // Building a large cache takes a while -- after a change to the shaders every program is

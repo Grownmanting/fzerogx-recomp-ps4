@@ -213,7 +213,11 @@ static constexpr size_t kFeMaxBytes = 8u << 20;
 // after it: three frames from the guest to the screen when the renderer is the slow stage,
 // at the same frame rate as with two each, which made six), waiting at the end of a frame
 // (in real time only, so replays are unaffected). See also kMaxQueuedBatches in xf.cpp.
-static constexpr size_t kFeMaxFrames = 2;
+// PS4 had raised it to 2; tuning.txt fe_frames=1 restores upstream's 1. The further the
+// guest runs ahead, the more vertex arrays and matrices it may rewrite before the front end
+// reads them for the frame before.
+static size_t kFeMaxFrames = 2;
+void gx::set_fe_max_frames(int n) { kFeMaxFrames = n < 1 ? 1 : (size_t)n; }
 static std::deque<uint64_t> g_frame_ends;   // where each frame not yet processed ends
 static std::vector<uint8_t> g_skim_out;
 
@@ -278,6 +282,7 @@ static void fe_thread_main() {
 template <class Pred> static void guest_wait(std::unique_lock<std::mutex>& lk, Pred ready) {
     if (ready()) return;
     g_guest_waiting = true;
+    PROF_SCOPE(kProfGfxWait);
     g_fe_done_cv.wait(lk, ready);
     g_guest_waiting = false;
 }
@@ -365,13 +370,30 @@ static bool token_eager() {
     return on;
 }
 
+// PS4 experiment. At a draw-done (GXDrawDone / GXSetDrawDone) the guest normally waits
+// until the front end has processed everything, which puts the front end's whole frame of
+// work (and, when the renderer is behind, the transform's and the renderer's) in series
+// with the game: 7-30 ms a race frame on a PS4. 1 raises the signal at once and lets the
+// game start its next frame while the graphics threads finish this one; the frame-end
+// bound (kFeMaxFrames) still keeps the game from running further ahead than that.
+// What it can break: anything drawn from memory the game rewrites right after the
+// draw-done (vertex arrays, indexed matrices) may be read already rewritten, which shows
+// as geometry in the wrong place or flickering for a frame. 0 restores the exact behaviour.
+// Set at startup from /data/fzerogx/tuning.txt (ps4_main.cpp): async_drawdone=0 turns it off.
+#ifdef __PS4__
+static bool g_async_drawdone = true;
+#else
+static bool g_async_drawdone = false;
+#endif
+void gx::set_async_drawdone(bool on) { g_async_drawdone = on; }
+
 static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) {
     switch (kind) {
     case gx::SkimSync::Token:
     case gx::SkimSync::TokenInt:
     case gx::SkimSync::Finish:
         fe_submit();
-        if (kind == gx::SkimSync::Finish || token_eager()) fe_wait_idle();
+        if ((kind == gx::SkimSync::Finish && !g_async_drawdone) || token_eager()) fe_wait_idle();
         else g_token_at = g_fe_handed;
         if (kind != gx::SkimSync::Finish) {
             g_tok_latest = (uint16_t)value;
@@ -415,7 +437,9 @@ static uint32_t cp_consume(const uint8_t* data, uint32_t len, uint32_t* need) {
     // batches the front end had often not started on what it was waited for. In a room of
     // skinned models setting thirty tokens a frame, 4 KB took the guest from 59 to 73 fps
     // (8 KB and 2 KB were within 2 fps of it).
-    if (g_skim_out.size() >= (32u << 10)) fe_submit();
+    // (The PS4 build had raised this to 32 KB. At a draw-done the guest waits for whatever
+    // the front end has not yet started on, and a larger hand-off leaves more of that.)
+    if (g_skim_out.size() >= (4u << 10)) fe_submit();
     return used;
 }
 
@@ -579,7 +603,7 @@ static void gp_flush32() {
     g_gp_len -= 32;
 }
 
-extern "C" void gp_flush_line() { gp_flush32(); }
+extern "C" void gp_flush_line() { PROF_SCOPE(kProfPipe); gp_flush32(); }
 
 uint32_t gp_pending() { return g_gp_len; }
 

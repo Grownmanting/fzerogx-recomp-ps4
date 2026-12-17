@@ -712,6 +712,17 @@ static void load_xf_plan() {
 static uint32_t g_draw_seq;  // front-end draws so far, stamped into each vertex
 static thread_local uint32_t t_draw_seq;  // the draw being transformed
 
+#ifdef __PS4__
+static std::atomic<uint32_t> g_bad_vtx{0};
+static std::mutex g_bad_mutex;
+static char g_bad_sample[200];
+static void xf_bad_vertex(const InVertex& v, float x, float y, float z) {
+    if (g_bad_vtx.fetch_add(1, std::memory_order_relaxed) != 0) return;  // keep the window's first
+    std::lock_guard<std::mutex> lk(g_bad_mutex);
+    snprintf(g_bad_sample, sizeof(g_bad_sample), "draw %u pnmtx %u in (%g, %g, %g) pos idx %u -> (%g, %g, %g)",
+             t_draw_seq, (unsigned)v.pnmtx, v.pos[0], v.pos[1], v.pos[2], (unsigned)v.pos_idx, x, y, z);
+}
+#endif
 static void transform_vertex(const InVertex& v, GpuVertex& o, bool has_nrm) {
     o.src_idx = v.pos_idx;
     o.src_draw = t_draw_seq;
@@ -722,6 +733,12 @@ static void transform_vertex(const InVertex& v, GpuVertex& o, bool has_nrm) {
                   pm[4] * px + pm[5] * py + pm[6] * pz + pm[7],
                   pm[8] * px + pm[9] * py + pm[10] * pz + pm[11]);
     o.pos[0] = pos.x; o.pos[1] = pos.y; o.pos[2] = pos.z;
+#ifdef __PS4__
+    // Diagnostics ("[badvtx]"): a position that is NaN, infinite or absurdly far, with the
+    // draw and the raw input it came from -- a stray triangle's corner from bad data or bad
+    // maths is caught here; one merely in the wrong place is not.
+    if (!(fabsf(pos.x) < 1e7f && fabsf(pos.y) < 1e7f && fabsf(pos.z) < 1e7f)) xf_bad_vertex(v, pos.x, pos.y, pos.z);
+#endif
     const float* nm = g_nrmmtx;
     auto nmul = [&](const float* a) {
         return normalize(v3(nm[0] * a[0] + nm[1] * a[1] + nm[2] * a[2],
@@ -1946,6 +1963,11 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
                          (unsigned long long)(sum_draws / ft_frames), (unsigned long long)(sum_verts / ft_frames),
                          (unsigned long long)(sum_tex_kb / ft_frames), queue_depth());
                 if (ps4_boot_trace) ps4_boot_trace(buf);
+                if (const uint32_t nbad = g_bad_vtx.exchange(0)) {
+                    std::lock_guard<std::mutex> lk(g_bad_mutex);
+                    snprintf(buf, sizeof(buf), "[badvtx] %u bad vertex positions in the last 60 frames; first: %s", nbad, g_bad_sample);
+                    if (ps4_boot_trace) ps4_boot_trace(buf);
+                }
                 ft_frames = 0; sum_int = sum_fe = sum_tex = 0; sum_draws = sum_verts = sum_tex_kb = 0;
             }
             g_last_present = now;

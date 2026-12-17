@@ -1,3 +1,4 @@
+#include <atomic>
 // GX texture decoding (all formats -> RGBA8), TLUT (palette) memory, and the
 // guest-side texture cache.
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include "render.h"
 #include "texture.h"
 #include <unordered_map>
+#include <unordered_set>
 
 namespace gx {
 
@@ -266,6 +268,45 @@ struct KeyHash {
 static std::unordered_map<Key, CacheEntry, KeyHash> g_cache;
 static std::unordered_map<uint32_t, EfbCopyEntry> g_efb_copies;  // by address
 
+#ifdef __PS4__
+// Diagnostics: textures decoded again and again. A texture whose memory changes every
+// frame -- even on a paused game -- is decoded every frame; every 300 frames the ones
+// decoded most often are logged ("[texchurn]"), with whether an EFB copy was ever made
+// to the same address, so a stray effect's texture can be named.
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
+struct ChurnInfo { uint32_t count, fmt, w, h, changes; uint64_t last_hash; };
+static std::unordered_map<uint32_t, ChurnInfo> g_churn;
+static std::unordered_set<uint32_t> g_ever_copied;
+static std::unordered_set<uint32_t> g_tex_hide;
+static uint32_t g_churn_start;
+static void tex_churn_note(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, uint64_t hash) {
+    ChurnInfo& c = g_churn[addr];
+    c.count++;
+    c.fmt = fmt; c.w = w; c.h = h;
+    if (c.count > 1 && hash != c.last_hash) c.changes++;
+    c.last_hash = hash;
+    if (g_frame_counter - g_churn_start < 300) return;
+    std::vector<std::pair<uint32_t, uint32_t>> top;
+    for (auto& kv : g_churn)
+        if (kv.second.count >= 10) top.push_back({kv.second.count, kv.first});
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    char buf[200];
+    snprintf(buf, sizeof(buf), "[texchurn] f%u: %zu textures decoded 10+ times in the last %u frames",
+             g_frame_counter, top.size(), g_frame_counter - g_churn_start);
+    if (ps4_boot_trace) ps4_boot_trace(buf);
+    for (size_t i = 0; i < top.size() && i < 6; i++) {
+        const ChurnInfo& ci = g_churn[top[i].second];
+        snprintf(buf, sizeof(buf), "[texchurn]   addr=%08X fmt=%u %ux%u decoded %u times, contents changed %u times%s",
+                 0x80000000u | top[i].second, ci.fmt, ci.w, ci.h, ci.count, ci.changes,
+                 g_ever_copied.count(top[i].second) ? ", an EFB copy was made here once" : "");
+        if (ps4_boot_trace) ps4_boot_trace(buf);
+    }
+    g_churn.clear();
+    g_churn_start = g_frame_counter;
+}
+#endif
+
+
 // A copy is kept on the GPU and never written to RAM, so the RAM at its destination is
 // whatever was there before. If that changes, the game has put something else there -- a
 // texture loaded into memory the copy's buffer used to occupy -- and the address no longer
@@ -329,6 +370,9 @@ uint32_t texture_register_efb_copy(uint32_t addr, uint32_t w, uint32_t h, uint32
     e.last_frame = e.checked_frame = g_frame_counter;
     e.ram = efb_copy_fingerprint(addr, w, h);
     g_efb_copies[addr] = e;
+#ifdef __PS4__
+    g_ever_copied.insert(addr);
+#endif
     return e.tex->id;
 }
 
@@ -395,7 +439,34 @@ static void efb_copy_palette(const TexParams& p, uint32_t copy_fmt, TexLookup& r
     r.pal_bits = bits;
 }
 
+static TexLookup texture_lookup_impl(const TexParams& p, std::vector<std::shared_ptr<TexData>>& new_textures);
+
+#ifdef __PS4__
+// tex_trace=<addr>: the ids handed out for that address, newest 64, for the draw trace.
+static uint32_t g_trace_addr = 0;
+static std::atomic<uint32_t> g_trace_ids[64];
+static std::atomic<uint32_t> g_trace_pos{0};
+void texture_trace(uint32_t addr) { g_trace_addr = (addr & 0x03FFFFFFu) | 0x80000000u; }
+bool texture_trace_active() { return g_trace_addr != 0; }
+static std::atomic<bool> g_trace_seen{false};
+bool texture_trace_seen() { return g_trace_seen.load(std::memory_order_relaxed); }
+bool texture_trace_has(uint32_t id) {
+    for (auto& v : g_trace_ids) if (v.load(std::memory_order_relaxed) == id) return true;
+    return false;
+}
+#endif
+
 TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData>>& new_textures) {
+    TexLookup r = texture_lookup_impl(p, new_textures);
+#ifdef __PS4__
+    if (g_trace_addr && (p.addr & 0x03FFFFFFu) == (g_trace_addr & 0x03FFFFFFu)) g_trace_seen.store(true, std::memory_order_relaxed);
+    if (g_trace_addr && (p.addr & 0x03FFFFFFu) == (g_trace_addr & 0x03FFFFFFu) && r.id && !texture_trace_has(r.id))
+        g_trace_ids[g_trace_pos.fetch_add(1, std::memory_order_relaxed) & 63].store(r.id, std::memory_order_relaxed);
+#endif
+    return r;
+}
+
+static TexLookup texture_lookup_impl(const TexParams& p, std::vector<std::shared_ptr<TexData>>& new_textures) {
     uint32_t addr = p.addr & 0x03FFFFFF;
     // EFB copies at this address take priority (the copy isn't written back to RAM),
     // unless the RAM there has changed since, which means the copy has been replaced.
@@ -477,6 +548,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     for (uint32_t l = 0; l < p.levels; l++) {
         std::vector<uint32_t> px(w * h);
         decode_level(src, p.fmt, w, h, pal, p.tlut_fmt, px.data());
+#ifdef __PS4__
+        if (!g_tex_hide.empty() && g_tex_hide.count(addr & 0x03FFFFFFu)) std::fill(px.begin(), px.end(), 0u);
+#endif
         td->levels.push_back(std::move(px));
         src += texture_size_bytes(p.fmt, w, h);
         w = w > 1 ? w / 2 : 1;
@@ -484,6 +558,9 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     }
     e.variants.push_back({pal_hash, td});
     new_textures.push_back(td);
+#ifdef __PS4__
+    tex_churn_note(addr, p.fmt, p.width, p.height, e.hash);
+#endif
     // GCN_TEXLOG=1 reports every texture decoded: where it came from, its shape, and how
     // much of its top level is anything but black -- which tells a texture the game never
     // wrote (all zero) from one the shader is mishandling.
@@ -523,6 +600,18 @@ void texture_take_dead(std::vector<uint32_t>& out) {
 
 // Drop decoded textures the game has stopped referencing. Each entry holds every mip
 // level as RGBA8, so a long race would otherwise accumulate hundreds of megabytes.
+// PS4 limits on what the texture cache keeps (see texture_evict); tuning.txt tex_cache=
+// and efb_copies= change them. Upstream kept 512 EFB copies and no cap on the cache.
+static size_t g_max_cache = 650, g_max_copies = 512;   // 96 left cars black and the HUD missing
+// PS4 diagnostics: textures at these addresses decode as fully transparent (tuning.txt
+// tex_hide=8147F0A0), to tell whether a stray effect is drawn from one of them.
+void texture_hide(uint32_t addr) { g_tex_hide.insert(addr & 0x03FFFFFFu); }
+
+void texture_set_limits(int cache, int copies) {
+    if (cache > 0) g_max_cache = (size_t)cache;
+    if (copies > 0) g_max_copies = (size_t)copies;
+}
+
 void texture_evict() {
     static constexpr uint32_t kIdleFrames = 240;  // ~8 s at 30 fps
     if ((g_frame_counter & 63) != 0) return;
@@ -551,7 +640,7 @@ void texture_evict() {
     // there are more than kMaxCopies, oldest first: a game can also copy out dozens of
     // sprites a frame to addresses that rotate, and that map would otherwise grow without
     // bound, with a GL texture per entry.
-    static constexpr size_t kMaxCache = 650;
+    const size_t kMaxCache = g_max_cache;
     if (g_cache.size() > kMaxCache) {
         std::vector<std::pair<uint32_t, Key>> by_age;
         by_age.reserve(g_cache.size());
@@ -565,7 +654,7 @@ void texture_evict() {
             }
         }
     }
-    static constexpr size_t kMaxCopies = 96;
+    const size_t kMaxCopies = g_max_copies;
     for (auto it = g_efb_copies.begin(); it != g_efb_copies.end();) {
         const EfbCopyEntry& c = it->second;
         if (g_frame_counter - c.last_frame > kIdleFrames && efb_copy_fingerprint(it->first, c.w, c.h) != c.ram)

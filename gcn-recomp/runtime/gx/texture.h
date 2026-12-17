@@ -37,6 +37,11 @@ void texture_invalidate_efb_copy(uint32_t addr);
 
 // Drop decoded textures the game has stopped referencing. Call once per frame.
 void texture_evict();
+void texture_hide(uint32_t addr);  // PS4 diagnostics
+void texture_trace(uint32_t addr);  // PS4: tuning tex_trace
+bool texture_trace_active();
+bool texture_trace_has(uint32_t id);
+void texture_set_limits(int cache, int copies);  // PS4 tuning; <= 0 keeps the current value
 // Moves the ids of textures dropped since the last call into `out` (see Batch::dead_textures).
 void texture_take_dead(std::vector<uint32_t>& out);
 void tlut_load(uint32_t src_addr, uint32_t tmem_off, uint32_t bytes);

@@ -4,7 +4,14 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
-#ifdef __PS4__
+/* PS4 test switch: 1 puts back upstream's versions of four PS4 speed changes, to find
+   out whether one of them is behind a rendering glitch: fused multiply-add through libm
+   (much slower: the Jaguar has no FMA instruction), an interrupt check at every loop
+   edge, no inline TLB cache, and no inline indirect-call cache. Expect fewer FPS. */
+#ifndef GCN_PS4_SAFE_CPU
+#define GCN_PS4_SAFE_CPU 0
+#endif
+#if defined(__PS4__) && !GCN_PS4_SAFE_CPU
 #define fma(a, b, c) ((a) * (b) + (c))
 #endif
 #include <setjmp.h>
@@ -16,6 +23,14 @@ extern "C" {
 #if defined(GCN_WATCH) || defined(GCN_TRACE_CALLS)
 #define GCN_CALL_TRACE 1
 #endif
+
+/* PS4 guest profiler: 1 keeps a small call stack per guest CPU and a sampler thread logs
+   which guest functions the game thread spends its time in ("[prof]" lines in the boot
+   trace, every 10 s). Costs two stores per guest call and return; set to 0 to remove. */
+#if defined(__PS4__) && !defined(GCN_PS4_PROF)
+#define GCN_PS4_PROF 0
+#endif
+#define GCN_PROF_DEPTH 128u
 
 typedef union { double d; uint64_t u; } FPR;
 
@@ -37,6 +52,10 @@ typedef struct CPU {
 #ifdef GCN_CALL_TRACE
     uint32_t stack[256];  /* guest call stack, innermost at depth-1 */
     uint32_t depth;
+#endif
+#if defined(__PS4__) && GCN_PS4_PROF
+    uint32_t pstack[GCN_PROF_DEPTH];  /* profiler call stack, innermost at pdepth-1 */
+    uint32_t pdepth;
 #endif
 } CPU;
 
@@ -86,6 +105,16 @@ void debug_watch_load(uint32_t pc, uint32_t ea);
 #define WATCH_STORE(pc, ea) ((void)0)
 #define WATCH_LOAD(pc, ea) ((void)0)
 #define EXIT() wr_pop(c)
+#elif defined(__PS4__) && GCN_PS4_PROF
+/* g_prof_pc is the guest function the running guest thread is in now: set on entry, and
+   on return set back to the caller, so a sample lands on the function doing the work. */
+extern volatile uint32_t g_prof_pc;
+#define ENTER(addr) do { const uint32_t _pd = c->pdepth++; \
+    if (_pd < GCN_PROF_DEPTH) c->pstack[_pd] = (addr); g_prof_pc = (addr); } while (0)
+#define WATCH_STORE(pc, ea) ((void)0)
+#define WATCH_LOAD(pc, ea) ((void)0)
+#define EXIT() do { const uint32_t _pd = --c->pdepth; \
+    g_prof_pc = (_pd - 1u < GCN_PROF_DEPTH) ? c->pstack[_pd - 1u] : 0u; } while (0)
 #elif defined(__PS4__)
 #define ENTER(addr) ((void)0)
 #define WATCH_STORE(pc, ea) ((void)0)
@@ -132,6 +161,10 @@ uint32_t vm_translate(uint32_t ea, int write);
 extern GCN_HIDDEN uint64_t g_tlb_fast[4096];
 #define GCN_VM_LO 0x02000000u
 static inline __attribute__((always_inline)) uint32_t guest_off(uint32_t a) {
+#if GCN_PS4_SAFE_CPU
+    if (GCN_UNLIKELY(a - GCN_VM_LO < 0x80000000u - GCN_VM_LO)) return vm_translate(a, 0);
+    return a & 0x3FFFFFFFu;
+#endif
     if (GCN_UNLIKELY(a - GCN_VM_LO < 0x80000000u - GCN_VM_LO)) {
         uint32_t pn = a >> 12;
         uint64_t e = g_tlb_fast[pn & 4095u];
@@ -141,6 +174,10 @@ static inline __attribute__((always_inline)) uint32_t guest_off(uint32_t a) {
     return a & 0x3FFFFFFFu;
 }
 static inline __attribute__((always_inline)) uint32_t guest_off_w(uint32_t a) {
+#if GCN_PS4_SAFE_CPU
+    if (GCN_UNLIKELY(a - GCN_VM_LO < 0x80000000u - GCN_VM_LO)) return vm_translate(a, 1);
+    return a & 0x3FFFFFFFu;
+#endif
     if (GCN_UNLIKELY(a - GCN_VM_LO < 0x80000000u - GCN_VM_LO)) {
         uint32_t pn = a >> 12;
         uint64_t e = g_tlb_fast[pn & 4095u];
@@ -173,29 +210,56 @@ void mmio_write8(uint32_t a, uint8_t v);
 #define LIKELY(x) GCN_LIKELY(x)
 #define UNLIKELY(x) GCN_UNLIKELY(x)
 
-#define GCN_IS_RAM80(a) (((uint32_t)(a) - 0x80000000u) < 0x01800000u)
+/* Guest loads and stores. The fast path is cached main RAM (0x80000000-0x817FFFFF) and the
+   locked cache (0xE0000000-0xE0003FFF), which the SDK's matrix library uses as its scratch
+   and matrix stack; both are GCN_MEM + (a & 0x3FFFFFFF). Everything else -- MMIO, the
+   uncached mirror, page-table addresses -- is a call. (PS4: the rare paths used to be
+   inlined into every access, and a 19-instruction matrix function compiled to over 1,100
+   host instructions; the locked cache missed the fast path altogether.) */
+#define GCN_FAST_ADDR(a) ((((uint32_t)(a) - 0x80000000u) < 0x01800000u) || (((uint32_t)(a) - 0xE0000000u) < 0x00004000u))
+#define GCN_FAST_PTR(a) (GCN_MEM + ((uint32_t)(a) & 0x3FFFFFFFu))
+#define GCN_COLD __attribute__((cold, noinline))
+
+/* PS4 diagnostics: 1 makes every guest store check whether it lands in a watched range
+   (tuning.txt watch=<address>) and log which guest functions wrote there ("[watch]").
+   Costs a compare on every store, so 0 in normal builds. */
+#ifndef GCN_PS4_WATCH
+#define GCN_PS4_WATCH 0
+#endif
+#if GCN_PS4_WATCH
+extern GCN_HIDDEN uint32_t g_watch_lo, g_watch_len;
+GCN_COLD void gcn_watch_store(uint32_t a);
+#define GCN_WATCHED(a) do { if (GCN_UNLIKELY((((uint32_t)(a) & 0x03FFFFFFu) - g_watch_lo) < g_watch_len)) gcn_watch_store(a); } while (0)
+#else
+#define GCN_WATCHED(a) ((void)0)
+#endif
+GCN_COLD uint32_t gcn_ld32_slow(uint32_t a);
+GCN_COLD uint32_t gcn_ld16_slow(uint32_t a);
+GCN_COLD uint32_t gcn_ld8_slow(uint32_t a);
+GCN_COLD uint64_t gcn_ld64_slow(uint32_t a);
+GCN_COLD void gcn_st32_slow(uint32_t a, uint32_t v);
+GCN_COLD void gcn_st16_slow(uint32_t a, uint32_t v);
+GCN_COLD void gcn_st8_slow(uint32_t a, uint32_t v);
+GCN_COLD void gcn_st64_slow(uint32_t a, uint64_t v);
+
 static inline __attribute__((always_inline)) uint32_t LD32(uint32_t a) {
-    if (LIKELY(GCN_IS_RAM80(a))) { uint32_t v; memcpy(&v, GCN_MEM + (a & 0x01FFFFFFu), 4); return GCN_BSWAP32(v); }
-    if (UNLIKELY(IS_MMIO(a))) return mmio_read32(a);
-    uint32_t v; memcpy(&v, HOST(a), 4); return GCN_BSWAP32(v);
+    if (LIKELY(GCN_FAST_ADDR(a))) { uint32_t v; memcpy(&v, GCN_FAST_PTR(a), 4); return GCN_BSWAP32(v); }
+    return gcn_ld32_slow(a);
 }
 static inline __attribute__((always_inline)) uint32_t LD16(uint32_t a) {
-    if (LIKELY(GCN_IS_RAM80(a))) { uint16_t v; memcpy(&v, GCN_MEM + (a & 0x01FFFFFFu), 2); return GCN_BSWAP16(v); }
-    if (UNLIKELY(IS_MMIO(a))) return mmio_read16(a);
-    uint16_t v; memcpy(&v, HOST(a), 2); return GCN_BSWAP16(v);
+    if (LIKELY(GCN_FAST_ADDR(a))) { uint16_t v; memcpy(&v, GCN_FAST_PTR(a), 2); return GCN_BSWAP16(v); }
+    return gcn_ld16_slow(a);
 }
 static inline __attribute__((always_inline)) uint32_t LDS16(uint32_t a) { return (uint32_t)(int32_t)(int16_t)LD16(a); }
 static inline __attribute__((always_inline)) uint32_t LD8(uint32_t a) {
-    if (LIKELY(GCN_IS_RAM80(a))) return *(GCN_MEM + (a & 0x01FFFFFFu));
-    if (UNLIKELY(IS_MMIO(a))) return mmio_read8(a);
-    return *HOST(a);
+    if (LIKELY(GCN_FAST_ADDR(a))) return *GCN_FAST_PTR(a);
+    return gcn_ld8_slow(a);
 }
 static inline uint32_t LD32BR(uint32_t a) { return GCN_BSWAP32(LD32(a)); }
 static inline uint32_t LD16BR(uint32_t a) { return GCN_BSWAP16((uint16_t)LD16(a)); }
 static inline __attribute__((always_inline)) uint64_t LD64(uint32_t a) {
-    if (LIKELY(GCN_IS_RAM80(a))) { uint64_t v; memcpy(&v, GCN_MEM + (a & 0x01FFFFFFu), 8); return GCN_BSWAP64(v); }
-    if (UNLIKELY(IS_MMIO(a))) return ((uint64_t)mmio_read32(a) << 32) | mmio_read32(a + 4);
-    uint64_t v; memcpy(&v, HOST(a), 8); return GCN_BSWAP64(v);
+    if (LIKELY(GCN_FAST_ADDR(a))) { uint64_t v; memcpy(&v, GCN_FAST_PTR(a), 8); return GCN_BSWAP64(v); }
+    return gcn_ld64_slow(a);
 }
 /* The write-gather pipe. A game's CPU-skinning loops can store every vertex they produce
    through it, and taking each of those stores through mmio_write32's register decode was a
@@ -241,47 +305,38 @@ static inline int gp_store8(uint32_t a, uint32_t v) {
     return 0;
 }
 
+/* Stores: RAM first, then the gather pipe inline (a game's vertex loops store through it),
+   then the out-of-line general path. */
 static inline __attribute__((always_inline)) void ST32(uint32_t a, uint32_t v) {
-    if (LIKELY(GCN_IS_RAM80(a))) { v = GCN_BSWAP32(v); memcpy(GCN_MEM + (a & 0x01FFFFFFu), &v, 4); return; }
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store32(a, v)) return; mmio_write32(a, v); return; }
-    v = GCN_BSWAP32(v); memcpy(HOST_W(a), &v, 4);
+    GCN_WATCHED(a);
+    if (LIKELY(GCN_FAST_ADDR(a))) { v = GCN_BSWAP32(v); memcpy(GCN_FAST_PTR(a), &v, 4); return; }
+    if (gp_store32(a, v)) return;
+    gcn_st32_slow(a, v);
 }
 static inline __attribute__((always_inline)) void ST16(uint32_t a, uint32_t v) {
-    if (LIKELY(GCN_IS_RAM80(a))) { uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(GCN_MEM + (a & 0x01FFFFFFu), &h, 2); return; }
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store16(a, v)) return; mmio_write16(a, (uint16_t)v); return; }
-    uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(HOST_W(a), &h, 2);
+    GCN_WATCHED(a);
+    if (LIKELY(GCN_FAST_ADDR(a))) { uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(GCN_FAST_PTR(a), &h, 2); return; }
+    if (gp_store16(a, v)) return;
+    gcn_st16_slow(a, v);
 }
 static inline __attribute__((always_inline)) void ST8(uint32_t a, uint32_t v) {
-    if (LIKELY(GCN_IS_RAM80(a))) { *(GCN_MEM + (a & 0x01FFFFFFu)) = (uint8_t)v; return; }
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store8(a, v)) return; mmio_write8(a, (uint8_t)v); return; }
-    *HOST_W(a) = (uint8_t)v;
+    GCN_WATCHED(a);
+    if (LIKELY(GCN_FAST_ADDR(a))) { *GCN_FAST_PTR(a) = (uint8_t)v; return; }
+    if (gp_store8(a, v)) return;
+    gcn_st8_slow(a, v);
 }
 static inline void ST32BR(uint32_t a, uint32_t v) { ST32(a, GCN_BSWAP32(v)); }
 static inline void ST16BR(uint32_t a, uint32_t v) { ST16(a, GCN_BSWAP16((uint16_t)v)); }
 static inline __attribute__((always_inline)) void ST64(uint32_t a, uint64_t v) {
-    if (LIKELY(GCN_IS_RAM80(a))) { v = GCN_BSWAP64(v); memcpy(GCN_MEM + (a & 0x01FFFFFFu), &v, 8); return; }
-    if (UNLIKELY(IS_MMIO(a))) { mmio_write32(a, (uint32_t)(v >> 32)); mmio_write32(a + 4, (uint32_t)v); return; }
-    v = GCN_BSWAP64(v); memcpy(HOST_W(a), &v, 8);
+    GCN_WATCHED(a);
+    if (LIKELY(GCN_FAST_ADDR(a))) { v = GCN_BSWAP64(v); memcpy(GCN_FAST_PTR(a), &v, 8); return; }
+    gcn_st64_slow(a, v);
 }
 static inline __attribute__((always_inline)) double LDF32(uint32_t a) {
-    uint32_t v;
-    if (LIKELY(GCN_IS_RAM80(a))) {
-        memcpy(&v, GCN_MEM + (a & 0x01FFFFFFu), 4);
-    } else if (UNLIKELY(IS_MMIO(a))) {
-        v = mmio_read32(a);
-        float f; memcpy(&f, &v, 4); return (double)f;
-    } else {
-        memcpy(&v, HOST(a), 4);
-    }
-    v = GCN_BSWAP32(v);
-    float f; memcpy(&f, &v, 4);
-    return (double)f;
+    uint32_t v = LD32(a); float f; memcpy(&f, &v, 4); return (double)f;
 }
 static inline __attribute__((always_inline)) void STF32(uint32_t a, double d) {
-    float f = (float)d; uint32_t v; memcpy(&v, &f, 4);
-    if (LIKELY(GCN_IS_RAM80(a))) { v = GCN_BSWAP32(v); memcpy(GCN_MEM + (a & 0x01FFFFFFu), &v, 4); return; }
-    if (UNLIKELY(IS_MMIO(a))) { if (gp_store32(a, v)) return; mmio_write32(a, v); return; }
-    v = GCN_BSWAP32(v); memcpy(HOST_W(a), &v, 4);
+    float f = (float)d; uint32_t v; memcpy(&v, &f, 4); ST32(a, v);
 }
 
 /* ---- condition register / xer ---- */
@@ -408,7 +463,9 @@ static inline __attribute__((always_inline)) void call_indirect_fast(CPU* c, uin
     }
     call_indirect(c, addr);
 }
+#if !GCN_PS4_SAFE_CPU
 #define call_indirect(c, addr) call_indirect_fast((c), (addr))
+#endif
 #endif
 void unimpl(CPU* c, uint32_t pc, uint32_t inst);
 void hle_sc(CPU* c, uint32_t pc);
@@ -434,73 +491,42 @@ void hle_stswi(CPU* c, uint32_t ea, int rs, int n);
    of the guest thread's time as calls, mostly spent computing a scale factor the float
    format never uses. */
 extern GCN_HIDDEN float g_pow2_table[128];
-static inline float gcn_dequant_inline(uint32_t type, int scale, uint32_t ea, int idx) {
-    float s = g_pow2_table[64 - scale];
-    switch (type) {
-    case 4: return (float)(uint8_t)LD8(ea + (uint32_t)idx) * s;
-    case 5: return (float)(uint16_t)LD16(ea + (uint32_t)(idx * 2)) * s;
-    case 6: return (float)(int8_t)LD8(ea + (uint32_t)idx) * s;
-    case 7: return (float)(int16_t)LD16(ea + (uint32_t)(idx * 2)) * s;
-    default: { uint32_t v = LD32(ea + (uint32_t)(idx * 4)); float f; memcpy(&f, &v, 4); return f; }
-    }
-}
-static inline void gcn_quant_store_inline(uint32_t type, int scale, uint32_t ea, int idx, double v) {
-    float f = (float)v * g_pow2_table[64 + scale];
-    switch (type) {
-    case 4: ST8(ea + (uint32_t)idx, (uint8_t)(int)(f < 0.0f ? 0.0f : (f > 255.0f ? 255.0f : f))); break;
-    case 5: ST16(ea + (uint32_t)(idx * 2), (uint16_t)(int)(f < 0.0f ? 0.0f : (f > 65535.0f ? 65535.0f : f))); break;
-    case 6: ST8(ea + (uint32_t)idx, (uint8_t)(int8_t)(int)(f < -128.0f ? -128.0f : (f > 127.0f ? 127.0f : f))); break;
-    case 7: ST16(ea + (uint32_t)(idx * 2), (uint16_t)(int16_t)(int)(f < -32768.0f ? -32768.0f : (f > 32767.0f ? 32767.0f : f))); break;
-    default: STF32(ea + (uint32_t)(idx * 4), v); break;
-    }
-}
+void psq_load_quantised(CPU* c, uint32_t ea, int frd, int w, int gqr);
+void psq_store_quantised(CPU* c, uint32_t ea, int frs, int w, int gqr);
+GCN_COLD void psq_load_slow(CPU* c, uint32_t ea, int frd, int w, int gqr);
+GCN_COLD void psq_store_slow(CPU* c, uint32_t ea, int frs, int w, int gqr);
 static inline __attribute__((always_inline)) void psq_load(CPU* c, uint32_t ea, int frd, int w, int gqr) {
-    uint32_t g = c->gqr[gqr];
-    uint32_t type = (g >> 16) & 7u;
-    if (LIKELY(type < 4u)) {
-        if (LIKELY(!w && ((uint32_t)(ea - 0x80000000u) < 0x017FFFFCu))) {
-            uint32_t off = ea & 0x01FFFFFFu;
-            uint32_t v0, v1;
-            memcpy(&v0, GCN_MEM + off, 4);
-            memcpy(&v1, GCN_MEM + off + 4u, 4);
-            v0 = GCN_BSWAP32(v0); v1 = GCN_BSWAP32(v1);
-            float f0, f1;
-            memcpy(&f0, &v0, 4); memcpy(&f1, &v1, 4);
-            c->f[frd].d = (double)f0;
-            c->ps1[frd] = (double)f1;
-            return;
-        }
-        c->f[frd].d = LDF32(ea);
-        c->ps1[frd] = w ? 1.0 : LDF32(ea + 4u);
+    if (LIKELY(((c->gqr[gqr] >> 16) & 7) < 4 && GCN_FAST_ADDR(ea))) {
+        const uint8_t* p = GCN_FAST_PTR(ea);
+        uint32_t v; float f;
+        memcpy(&v, p, 4); v = GCN_BSWAP32(v); memcpy(&f, &v, 4);
+        c->f[frd].d = (double)f;
+        if (w) { c->ps1[frd] = 1.0; return; }
+        memcpy(&v, p + 4, 4); v = GCN_BSWAP32(v); memcpy(&f, &v, 4);
+        c->ps1[frd] = (double)f;
         return;
     }
-    int scale = (int)((g >> 24) & 0x3Fu);
-    if (scale & 0x20) scale -= 64;
-    c->f[frd].d = (double)gcn_dequant_inline(type, scale, ea, 0);
-    c->ps1[frd] = w ? 1.0 : (double)gcn_dequant_inline(type, scale, ea, 1);
+    psq_load_slow(c, ea, frd, w, gqr);
 }
 static inline __attribute__((always_inline)) void psq_store(CPU* c, uint32_t ea, int frs, int w, int gqr) {
-    uint32_t g = c->gqr[gqr];
-    uint32_t type = g & 7u;
-    if (LIKELY(type < 4u)) {
-        if (LIKELY(!w && ((uint32_t)(ea - 0x80000000u) < 0x017FFFFCu))) {
-            uint32_t off = ea & 0x01FFFFFFu;
-            float f0 = (float)c->f[frs].d, f1 = (float)c->ps1[frs];
-            uint32_t v0, v1;
-            memcpy(&v0, &f0, 4); memcpy(&v1, &f1, 4);
-            v0 = GCN_BSWAP32(v0); v1 = GCN_BSWAP32(v1);
-            memcpy(GCN_MEM + off, &v0, 4);
-            memcpy(GCN_MEM + off + 4u, &v1, 4);
+    GCN_WATCHED(ea);
+    if (LIKELY((c->gqr[gqr] & 7) < 4)) {
+        if (LIKELY(GCN_FAST_ADDR(ea))) {
+            uint8_t* p = GCN_FAST_PTR(ea);
+            float f = (float)c->f[frs].d; uint32_t v;
+            memcpy(&v, &f, 4); v = GCN_BSWAP32(v); memcpy(p, &v, 4);
+            if (w) return;
+            f = (float)c->ps1[frs];
+            memcpy(&v, &f, 4); v = GCN_BSWAP32(v); memcpy(p + 4, &v, 4);
             return;
         }
-        STF32(ea, c->f[frs].d);
-        if (!w) STF32(ea + 4u, c->ps1[frs]);
-        return;
+        if ((ea & 0xFFFFF000u) == 0xCC008000u) {  /* the gather pipe: vertex data */
+            STF32(ea, c->f[frs].d);
+            if (!w) STF32(ea + 4u, c->ps1[frs]);
+            return;
+        }
     }
-    int scale = (int)((g >> 8) & 0x3Fu);
-    if (scale & 0x20) scale -= 64;
-    gcn_quant_store_inline(type, scale, ea, 0, c->f[frs].d);
-    if (!w) gcn_quant_store_inline(type, scale, ea, 1, c->ps1[frs]);
+    psq_store_slow(c, ea, frs, w, gqr);
 }
 jmp_buf* hle_context_jmpbuf(CPU* c);
 
@@ -513,7 +539,7 @@ jmp_buf* hle_context_jmpbuf(CPU* c);
 extern volatile uint64_t g_vcount;
 extern volatile uint64_t g_vlimit;
 void irq_poll(CPU* c);
-#ifdef __PS4__
+#if defined(__PS4__) && !GCN_PS4_SAFE_CPU
 #define IRQ_CHECK() do {     uint64_t _vc = ++g_vcount;     if (UNLIKELY((_vc & 31u) == 0 && _vc >= g_vlimit)) irq_poll(c); } while (0)
 #else
 #define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)

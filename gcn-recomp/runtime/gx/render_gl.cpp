@@ -7,6 +7,7 @@
 #include "render_gl.h"
 #include "shadergen.h"
 #include "gl.h"
+#include <atomic>
 #include <algorithm>
 #include <chrono>
 #include <unordered_map>
@@ -285,6 +286,16 @@ static constexpr int kVertexRing = 6;
 // buffers: g_vaos[set][n] reads n coordinates at packed_stride(n). g_vao is the one bound.
 static GLuint g_vaos[kVertexRing][9], g_vbos[kVertexRing], g_ebos[kVertexRing];
 static int g_vertex_set = 0;
+// PS4: a fence after each set's last draws, waited on before the set is filled again.
+// Upstream relies on glBufferData to wait for (or orphan) a buffer the GPU still reads;
+// Piglet's may not, and a batch's vertices overwritten while the GPU drew the one before
+// showed as large stray triangles that moved every frame, even on a paused game.
+// tuning.txt ring_fence=0 turns it off.
+static GLsync g_ring_fence[kVertexRing] = {};
+static bool g_ring_fence_on = true;
+static uint32_t g_ring_waits, g_ring_sets;
+static double g_ring_wait_ms;
+void render_set_ring_fence(bool on) { g_ring_fence_on = on; }
 static GLuint g_vao, g_vbo, g_ebo;
 
 // Binds the vertex layout for a draw with `ntex` texture coordinates.
@@ -301,6 +312,7 @@ static void bind_vertex_format(uint32_t ntex) {
 // were packed less where they were first numbered -- so pointing the vertex arrays at it
 // instead would not do.
 static bool g_base_vertex = true;
+static bool g_small_idx = false;
 
 // What stalled a frame, for render_report_frame: programs compiled, and draws that were the
 // first of their program and blend state (g_seen_states), timed.
@@ -322,6 +334,16 @@ static void draw_cmd(const Batch& b, const Cmd& c) {
         return;
     }
     bind_vertex_format(draw_ntex(b.states[c.state]));
+    if (!g_base_vertex && g_small_idx) {
+        const uint32_t n = draw_ntex(b.states[c.state]);
+        const GLsizei stride = (GLsizei)packed_stride(n);
+        const uintptr_t at = (uintptr_t)((int64_t)c.base_vertex + c.vfirst) * stride;
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)(at + offsetof(GpuVertex, pos)));
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)(at + offsetof(GpuVertex, col[0])));
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)(at + offsetof(GpuVertex, col[1])));
+        for (uint32_t i = 0; i < n; i++)
+            glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)(at + offsetof(GpuVertex, tex) + i * 12));
+    }
     const void* first = (const void*)(uintptr_t)(c.first * sizeof(uint32_t));
     const bool timed = g_state_new;
     const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -352,18 +374,137 @@ void render_get_stall_stats(int* compiled, double* compile_ms, int* new_states, 
 
 // The batch's indices into the bound element buffer, each draw's base vertex added in
 // where the GL cannot add it (see g_base_vertex).
-static void upload_indices(const Batch& b) {
+// PS4 test (tuning vbo_upload=N): how a batch's vertices and indices reach their buffers.
+// 0: glBufferData from the batch's own memory (and a reused static vector for rebased
+//    indices), as before -- fine if the driver copies before glBufferData returns.
+// 1: from staging copies owned per ring set, untouched until that set comes round again,
+//    in case the driver reads the memory later.
+// 2: glBufferData(nullptr) then glMapBufferRange + memcpy + unmap: the copy is ours.
+#ifdef __PS4__
+// Mode 3 is the PS4's default: Sony's GL driver mishandles a vertex or index buffer that is
+// reallocated every frame (glBufferData) -- now and then a frame drew with vertices that
+// were not the ones given, stretching track geometry across the screen ("shards", seen
+// mostly in a race's first track preview and countdown). Keeping one allocation per
+// buffer and writing into it cured it over 35 minutes of the usual triggers.
+static int g_vbo_upload = 3;
+#else
+static int g_vbo_upload = 0;
+#endif
+// PS4 test (tuning small_idx=1): without base vertex, keep every index below the draw's own
+// vertex count and point the vertex arrays at the draw's first vertex instead, in case the
+// driver mishandles indices past 65535 (a race frame has 60-80 thousand vertices).
+void render_set_small_idx(bool on) { g_small_idx = on; }
+void render_set_vbo_upload(int mode) { g_vbo_upload = mode; }
+static void buffer_fill(GLenum target, const void* data, size_t bytes, std::vector<uint8_t>& stage) {
+    if (g_vbo_upload == 3) {
+        // 3: each buffer keeps one allocation, made larger only when a batch outgrows it;
+        // the data is written into it (the ring fence has waited for the GPU to be done
+        // with this set), so the driver never frees or moves a vertex buffer between frames.
+        size_t& cap = stage.empty() ? (stage.resize(sizeof(size_t), 0), *(size_t*)stage.data()) : *(size_t*)stage.data();
+        if (bytes > cap) {
+            cap = (bytes + bytes / 2 + 0xFFFF) & ~(size_t)0xFFFF;
+            glBufferData(target, (GLsizeiptr)cap, nullptr, GL_DYNAMIC_DRAW);
+        }
+        if (bytes) glBufferSubData(target, 0, (GLsizeiptr)bytes, data);
+        return;
+    }
+    if (g_vbo_upload == 2 && bytes) {
+        glBufferData(target, (GLsizeiptr)bytes, nullptr, GL_STREAM_DRAW);
+        if (void* m = glMapBufferRange(target, 0, (GLsizeiptr)bytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT)) {
+            memcpy(m, data, bytes);
+            if (glUnmapBuffer(target)) return;
+        }
+        glBufferData(target, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);   // mapping failed
+        return;
+    }
+    if (g_vbo_upload == 1) {
+        if (stage.size() < bytes) stage.resize(bytes + bytes / 4);
+        memcpy(stage.data(), data, bytes);
+        data = stage.data();
+    }
+    glBufferData(target, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);
+}
+static std::vector<uint8_t> g_stage_vtx[6], g_stage_idx[6];
+#ifdef __PS4__
+// PS4 test (tuning pack_check=1): before a batch goes to the GPU, every index of every
+// draw is followed to the packed vertex the GPU will read (Batch::packed) and compared
+// with the transformed vertex it should be a copy of (Batch::verts, what the draw log
+// shows). A frame with any difference is logged as [packcheck].
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
+static bool g_pack_check = false;
+void render_set_pack_check(bool on) { g_pack_check = on; }
+static void pack_check(const Batch& b, uint32_t frame) {
+    static int logged = 0;
+    static uint32_t frames = 0, bad_frames = 0;
+    frames++;
+    uint32_t bad_draws = 0, bad_idx = 0, out_of_range = 0, first_bad_cmd = ~0u;
+    char detail[200] = "";
+    for (size_t ci = 0; ci < b.cmds.size(); ci++) {
+        const Cmd& c = b.cmds[ci];
+        if (c.type != CmdType::Draw) continue;
+        const uint32_t n = draw_ntex(b.states[c.state]);
+        const uint32_t stride = packed_stride(n);
+        bool bad = false;
+        for (uint32_t i = c.first; i < c.first + c.count; i++) {
+            const uint32_t v = b.indices[i];
+            const int64_t pi = (int64_t)v + c.base_vertex;
+            if (v >= b.verts.size() || pi < 0 || (size_t)(pi + 1) * stride > b.packed.size() ||
+                v < c.vfirst || v >= c.vfirst + c.vcount) {
+                out_of_range++;
+                bad = true;
+                if (!detail[0])
+                    snprintf(detail, sizeof(detail), "cmd %zu idx %u (draw's vertices %u..%u, %zu verts, packed slot %lld)",
+                             ci, v, c.vfirst, c.vfirst + c.vcount, b.verts.size(), (long long)pi);
+                continue;
+            }
+            const uint8_t* pk = b.packed.data() + (size_t)pi * stride;
+            const size_t cmp = c.prim == 0 ? stride : kPackedHead;  // lines/points get a texture offset
+            if (memcmp(pk, &b.verts[v], cmp) != 0) {
+                bad_idx++;
+                bad = true;
+                if (!detail[0]) {
+                    float p[3];
+                    memcpy(p, pk, 12);
+                    snprintf(detail, sizeof(detail), "cmd %zu idx %u: packed pos %.1f,%.1f,%.1f, transformed %.1f,%.1f,%.1f", ci, v,
+                             p[0], p[1], p[2], b.verts[v].pos[0], b.verts[v].pos[1], b.verts[v].pos[2]);
+                }
+            }
+        }
+        if (bad) { bad_draws++; if (first_bad_cmd == ~0u) first_bad_cmd = (uint32_t)ci; }
+    }
+    if (!bad_draws) {
+        if (frames % 600 == 0 && logged < 60) {
+            logged++;
+            char m[96];
+            snprintf(m, sizeof(m), "[packcheck] %u batches checked, %u with differences", frames, bad_frames);
+            if (ps4_boot_trace) ps4_boot_trace(m);
+        }
+        return;
+    }
+    bad_frames++;
+    if (logged >= 60) return;
+    logged++;
+    char m[384];
+    snprintf(m, sizeof(m), "[packcheck] frame %u: %u draws differ (%u vertices differ, %u indices outside their draw); first: %s",
+             frame, bad_draws, bad_idx, out_of_range, detail);
+    if (ps4_boot_trace) ps4_boot_trace(m);
+}
+#endif   // per ring set (kVertexRing)
+static void upload_indices(const Batch& b, int set) {
     if (g_base_vertex) {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, b.indices.size() * sizeof(uint32_t), b.indices.data(), GL_STREAM_DRAW);
+        buffer_fill(GL_ELEMENT_ARRAY_BUFFER, b.indices.data(), b.indices.size() * sizeof(uint32_t), g_stage_idx[set]);
         return;
     }
     static std::vector<uint32_t> rebased;
     rebased = b.indices;
     for (const Cmd& c : b.cmds) {
         if (c.type != CmdType::Draw) continue;
-        for (uint32_t i = c.first; i < c.first + c.count; i++) rebased[i] += (uint32_t)c.base_vertex;
+        if (g_small_idx)   // relative to the draw's first vertex; draw_cmd points the arrays there
+            for (uint32_t i = c.first; i < c.first + c.count; i++) rebased[i] -= c.vfirst;
+        else
+            for (uint32_t i = c.first; i < c.first + c.count; i++) rebased[i] += (uint32_t)c.base_vertex;
     }
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, rebased.size() * sizeof(uint32_t), rebased.data(), GL_STREAM_DRAW);
+    buffer_fill(GL_ELEMENT_ARRAY_BUFFER, rebased.data(), rebased.size() * sizeof(uint32_t), g_stage_idx[set]);
 }
 static GLuint g_copy_prog, g_copy_vao;
 static GLint g_copy_u_src, g_copy_u_rect, g_copy_u_mode, g_copy_u_depth;
@@ -388,6 +529,25 @@ static std::unordered_map<uint32_t, GlTex> g_textures;
 // them continuously, and without this both the GL objects and the decoded copies grow
 // without bound until the device runs out of memory and crawls.
 static uint32_t g_render_frame;
+// PS4 test (tuning tex_del_delay=N): GL textures the renderer lets go are deleted N frames
+// later instead of at once, in case the driver hands a texture's memory to a new one while
+// the GPU still reads it. 0 = at once, as before.
+static uint32_t g_tex_del_delay = 0;
+static std::vector<std::pair<uint32_t, GLuint>> g_tex_del_queue;
+static void gl_delete_tex(GLuint tex) {
+    if (!tex) return;
+    if (!g_tex_del_delay) { glDeleteTextures(1, &tex); return; }
+    g_tex_del_queue.push_back({g_render_frame, tex});
+}
+static void gl_delete_tex_due() {
+    if (g_tex_del_queue.empty()) return;
+    size_t keep = 0;
+    for (auto& e : g_tex_del_queue) {
+        if (g_render_frame - e.first >= g_tex_del_delay) glDeleteTextures(1, &e.second);
+        else g_tex_del_queue[keep++] = e;
+    }
+    g_tex_del_queue.resize(keep);
+}
 static std::unordered_map<uint32_t, GLuint> g_samplers;
 static int g_win_w, g_win_h;
 bool g_cull_swap = false;
@@ -530,6 +690,9 @@ static GLuint start_program(const std::string& src, GLuint* fs_out) {
 }
 
 // The link's outcome, which a program that fails to build makes fatal.
+#ifdef __PS4__
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
+#endif
 static bool finish_program(GLuint p, GLuint fs, const std::string& src) {
     GLint ok;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
@@ -540,6 +703,25 @@ static bool finish_program(GLuint p, GLuint fs, const std::string& src) {
         if (!ok) glGetShaderInfoLog(fs, sizeof(log), nullptr, log);
         else glGetProgramInfoLog(p, sizeof(log), nullptr, log);
         fprintf(stderr, "[shaders] fallback due to build error: %s\n", log);
+        // A failed build is drawn with another program (get_program), which is wrong for
+        // what it draws: say so in the boot trace, and keep the first few failures --
+        // source and the compiler's message -- in /data/fzerogx/shader_errors.txt.
+        {
+            static int failures = 0;
+            failures++;
+            char msg[200];
+            const char* nl = strchr(log, '\n');
+            const int first_line = nl ? (int)(nl - log) : (int)strlen(log);
+            snprintf(msg, sizeof(msg), "[shaders] BUILD FAILED #%d (%s): %.*s", failures, ok ? "link" : "compile",
+                     first_line > 120 ? 120 : first_line, log);
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+            if (failures <= 5) {
+                if (FILE* ef = fopen("/data/fzerogx/shader_errors.txt", failures == 1 ? "w" : "a")) {
+                    fprintf(ef, "==== failure %d (%s)\n---- log\n%s\n---- source\n%s\n", failures, ok ? "link" : "compile", log, src.c_str());
+                    fclose(ef);
+                }
+            }
+        }
         glDeleteShader(fs);
         glDeleteProgram(p);
         return false;
@@ -778,7 +960,37 @@ static constexpr size_t kLoadBatch = 16;
 
 #ifdef __PS4__
 static int g_shacc_compiles = 0;
+static int g_shacc_cap = 400;
+static bool g_shacc_release = true;
+// After each compile: report the count (a crash in the compiler then says how far it got)
+// and, if asked, tell the driver it may free the compiler's memory until the next one.
+static void shacc_compiled() {
+    if (g_shacc_release) {
+        if (glad_glReleaseShaderCompiler) glReleaseShaderCompiler();
+        static bool said;
+        if (!said) {
+            said = true;
+            if (ps4_boot_trace) ps4_boot_trace(glad_glReleaseShaderCompiler ? "[shaders] glReleaseShaderCompiler available, called after each compile"
+                                                                            : "[shaders] glReleaseShaderCompiler not available");
+        }
+    }
+    char msg[96];
+    snprintf(msg, sizeof(msg), "[shaders] compile %d (cap %d)", g_shacc_compiles, g_shacc_cap);
+    if (ps4_boot_trace) ps4_boot_trace(msg);
+}
 #endif
+// Whether runs of same-state triangle draws are merged into one GL draw (PS4 addition);
+// tuning.txt coalesce=0 turns it off, to tell whether it is behind a rendering glitch.
+static bool g_coalesce = true;
+void render_set_coalesce(bool on) { g_coalesce = on; }
+void render_set_shader_limits(int cap, bool release_compiler) {
+#ifdef __PS4__
+    g_shacc_cap = cap;
+    g_shacc_release = release_compiler;
+#else
+    (void)cap; (void)release_compiler;
+#endif
+}
 static void cache_load_start(CacheLoad& L, const ShaderKey& k, std::string src) {
 #ifdef __PS4__
     g_shacc_compiles++;
@@ -793,6 +1005,9 @@ static void cache_load_start(CacheLoad& L, const ShaderKey& k, std::string src) 
 static void cache_load_finish(CacheLoad& L) {
     for (CacheLoad::Started& s : L.batch) {
         if (finish_program(s.prog, s.fs, s.src)) register_program(s.k, s.prog);
+#ifdef __PS4__
+        shacc_compiled();
+#endif
     }
     L.batch.clear();
 }
@@ -965,7 +1180,7 @@ static const Program* get_program(const ShaderKey& k) {
         }
         return best;
     };
-    if (g_shacc_compiles >= 98 && !g_programs.empty()) {
+    if (g_shacc_compiles >= g_shacc_cap && !g_programs.empty()) {
         return &g_programs.emplace(k, *pick_best_fallback(k)).first->second;
     }
     g_shacc_compiles++;
@@ -983,6 +1198,9 @@ static const Program* get_program(const ShaderKey& k) {
             return &g_programs.emplace(k, *best).first->second;
         }
         const Program& pr = register_program(k, p);
+#ifdef __PS4__
+        shacc_compiled();
+#endif
         g_stall.compiled++;
         g_stall.compile_ms += ms_since(t0);
         if (frametime_on()) fprintf(stderr, "[shaders] compiled program %zu in %.1f ms\n", g_programs.size(), ms_since(t0));
@@ -1005,6 +1223,9 @@ static const Program* get_program(const ShaderKey& k) {
     glGetProgramiv(pp.prog, GL_COMPLETION_STATUS_KHR, &done);
     if (!done) return nullptr;
     finish_program(pp.prog, pp.fs, pp.src);
+#ifdef __PS4__
+    shacc_compiled();
+#endif
     const Program& pr = register_program(k, pp.prog);
     if (frametime_on())
         fprintf(stderr, "[shaders] built program %zu in the background in %.1f ms\n", g_programs.size(), ms_since(pp.t0));
@@ -1125,6 +1346,19 @@ void render_init(int internal_scale) {
         if (!g_dual_source)
             fprintf(stderr, "no GL_EXT_blend_func_extended: a blended draw stores its own alpha, not GXSetDstAlpha's\n");
         g_base_vertex = glDrawElementsBaseVertex != nullptr;
+#ifdef __PS4__
+        {
+            char msg[128];
+#ifndef GL_MAX_ELEMENT_INDEX
+#define GL_MAX_ELEMENT_INDEX 0x8D6B
+#endif
+            GLint64 max_index = 0;
+            glGetInteger64v(GL_MAX_ELEMENT_INDEX, &max_index);
+            snprintf(msg, sizeof(msg), "[vbo] base vertex %s, upload mode %d, small_idx %d, GL_MAX_ELEMENT_INDEX %lld",
+                     g_base_vertex ? "available" : "NOT available (indices rebased)", g_vbo_upload, (int)g_small_idx, (long long)max_index);
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+        }
+#endif
         if (!g_base_vertex)
             fprintf(stderr, "no glDrawElementsBaseVertex: base vertices are added into the indices instead\n");
     }
@@ -1370,16 +1604,75 @@ void render_set_internal_scale(int scale) {
 }
 
 // ---------------------------------------------------------------------------
+#ifdef __PS4__
+// tex_trace (tuning.txt): texture_lookup marks the ids it hands out for the traced address
+// (texture.cpp, gx::texture_trace_ids); every draw binding one is logged to this file.
+bool texture_trace_active();   // texture.cpp
+bool texture_trace_has(uint32_t id);
+bool texture_trace_seen();
+static FILE* g_trace_file = nullptr;
+static uint32_t g_trace_lines = 0;
+static bool g_trace_efb = false;
+static int g_hide_efbfmt = -1;
+// Snapshot (L3+R3 on the pad, ps4_main.cpp): the next frame's every draw is logged to
+// /data/fzerogx/snap_<frame>.txt, with its box on screen, and the frame as presented is
+// saved as /data/fzerogx/frame_<frame>_snap.png.
+static std::atomic<bool> g_snap_req{false};
+static uint32_t g_snap_frame = 0;
+static FILE* g_snap_file = nullptr;
+void render_request_snap() { g_snap_req.store(true); }
+void render_set_hide_efbfmt(int fmt) { g_hide_efbfmt = fmt; }
+void render_set_tex_del_delay(uint32_t frames) { g_tex_del_delay = frames; }
+void render_set_trace_efb(bool on) { g_trace_efb = on; }
+static bool ps4_draw_traced(const PixelState& st, uint32_t frame) {
+    if (!texture_trace_active() && !g_trace_efb) return false;
+    bool hit = false;
+    if (texture_trace_active())
+        for (int i = 0; i < 8 && !hit; i++)
+            if (st.tex_id[i] && texture_trace_has(st.tex_id[i])) hit = true;
+    // trace_efb=1: every draw sampling an EFB copy too, from launch. The log is two files
+    // used in turn, drawtrace_a.txt and drawtrace_b.txt, each restarted when the other
+    // fills, so the last 8,000-16,000 such draws before the game is closed are kept
+    // whatever happened earlier (menus, other races).
+    if (!hit && g_trace_efb)
+        for (int i = 0; i < 8 && !hit; i++)
+            if (st.tex_id[i] && st.tex_is_efb[i]) hit = true;
+    if (!hit) return false;
+    static int file_no = -1;
+    if (!g_trace_file || g_trace_lines >= 8000) {
+        if (g_trace_file) fclose(g_trace_file);
+        file_no = (file_no + 1) & 1;
+        const char* path = file_no ? "/data/fzerogx/drawtrace_b.txt" : "/data/fzerogx/drawtrace_a.txt";
+        g_trace_file = fopen(path, "w");
+        g_trace_lines = 0;
+        char msg[96];
+        snprintf(msg, sizeof(msg), "[trace] %s %s at frame %u", g_trace_file ? "writing" : "CANNOT OPEN", path, frame);
+        if (ps4_boot_trace) ps4_boot_trace(msg);
+        if (!g_trace_file) return false;
+    }
+    g_trace_lines++;
+    if ((g_trace_lines & 15) == 0) fflush(g_trace_file);
+    return true;
+}
+#endif
+
 uint64_t render_texture_hash(uint32_t id) {
     auto it = g_textures.find(id);
     return it == g_textures.end() ? 0 : it->second.hash;
 }
 
+// PS4: a texture uploaded again under the same id (one whose texels the game changed) is
+// rewritten in place with glTexSubImage2D into the GL texture it already has, rather than
+// made anew as upstream does. Draws already queued on the GPU may still read that texture.
+// tuning.txt tex_reuse=0 restores upstream's new texture per upload.
+static bool g_tex_reuse = true;
+void render_set_tex_reuse(bool on) { g_tex_reuse = on; }
+
 // `from_pbo`: the texels are in the bound pixel unpack buffer from `pbo_off` on, every level
 // in turn, rather than in `t` (upload_textures).
 static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_off = 0) {
     auto existing_it = g_textures.find(t.id);
-    const bool reuse_tex = (existing_it != g_textures.end() && !existing_it->second.efb && existing_it->second.tex != 0 &&
+    const bool reuse_tex = g_tex_reuse && (existing_it != g_textures.end() && !existing_it->second.efb && existing_it->second.tex != 0 &&
                             existing_it->second.w == (int)t.width && existing_it->second.h == (int)t.height &&
                             existing_it->second.levels == (uint32_t)t.levels.size());
     GlTex g{};
@@ -1430,13 +1723,13 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
             if (victim == g_textures.end() || it->second.last_used < victim->second.last_used) victim = it;
         }
         if (victim == g_textures.end()) break;
-        if (victim->second.tex) glDeleteTextures(1, &victim->second.tex);
+        gl_delete_tex(victim->second.tex);
         g_textures.erase(victim);
     }
 #endif
     if (!reuse_tex) {
         if (auto old_it = g_textures.find(t.id); old_it != g_textures.end() && old_it->second.tex) {
-            glDeleteTextures(1, &old_it->second.tex);
+            gl_delete_tex(old_it->second.tex);
         }
     }
     g_textures[t.id] = g;
@@ -1872,6 +2165,82 @@ static uint32_t point_tex_key(const PixelState& st) {
 }
 
 
+#ifdef __PS4__
+struct GlBindings {
+    GLint vao, array_buf, elem_buf, draw_fbo, read_fbo, active_tex, viewport[4], scissor[4];
+    GLint tex[16];
+    GLboolean blend, depth, scissor_on, cull;
+};
+static bool g_compile_restore = false;
+void render_set_compile_restore(bool on) { g_compile_restore = on; }
+static void gl_bindings_read(GlBindings& g) {
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &g.vao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &g.array_buf);
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &g.elem_buf);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &g.draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &g.read_fbo);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &g.active_tex);
+    glGetIntegerv(GL_VIEWPORT, g.viewport);
+    glGetIntegerv(GL_SCISSOR_BOX, g.scissor);
+    for (int i = 0; i < 16; i++) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &g.tex[i]);
+    }
+    glActiveTexture((GLenum)g.active_tex);
+    g.blend = glIsEnabled(GL_BLEND);
+    g.depth = glIsEnabled(GL_DEPTH_TEST);
+    g.scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+    g.cull = glIsEnabled(GL_CULL_FACE);
+}
+static void gl_bindings_check(const GlBindings& a) {
+    GlBindings b;
+    gl_bindings_read(b);
+    char msg[512];
+    int n = snprintf(msg, sizeof(msg), "[compile] changed by building a program:");
+    const int start = n;
+    auto add = [&](const char* what, GLint x, GLint y) {
+        if (x != y && n < (int)sizeof(msg) - 40) n += snprintf(msg + n, sizeof(msg) - n, " %s %d->%d", what, x, y);
+    };
+    add("vao", a.vao, b.vao);
+    add("array_buf", a.array_buf, b.array_buf);
+    add("elem_buf", a.elem_buf, b.elem_buf);
+    add("draw_fbo", a.draw_fbo, b.draw_fbo);
+    add("read_fbo", a.read_fbo, b.read_fbo);
+    add("active_tex", a.active_tex, b.active_tex);
+    for (int i = 0; i < 4; i++) add("viewport", a.viewport[i], b.viewport[i]);
+    for (int i = 0; i < 4; i++) add("scissor", a.scissor[i], b.scissor[i]);
+    for (int i = 0; i < 16; i++) { char t[8]; snprintf(t, sizeof(t), "tex%d", i); add(t, a.tex[i], b.tex[i]); }
+    add("blend", a.blend, b.blend);
+    add("depth", a.depth, b.depth);
+    add("scissor_on", a.scissor_on, b.scissor_on);
+    add("cull", a.cull, b.cull);
+    static int logged = 0;
+    if (n == start) {
+        if (logged < 3) { logged++; if (ps4_boot_trace) ps4_boot_trace("[compile] built a program; GL bindings unchanged"); }
+        return;
+    }
+    if (logged < 40) { logged++; if (ps4_boot_trace) ps4_boot_trace(msg); }
+    if (!g_compile_restore) return;
+    glBindVertexArray(a.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, a.array_buf);
+    if (a.vao == b.vao) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, a.elem_buf);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, a.draw_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, a.read_fbo);
+    for (int i = 0; i < 16; i++) {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, a.tex[i]);
+    }
+    glActiveTexture((GLenum)a.active_tex);
+    glViewport(a.viewport[0], a.viewport[1], a.viewport[2], a.viewport[3]);
+    glScissor(a.scissor[0], a.scissor[1], a.scissor[2], a.scissor[3]);
+    auto en = [](GLenum cap, GLboolean on) { if (on) glEnable(cap); else glDisable(cap); };
+    en(GL_BLEND, a.blend);
+    en(GL_DEPTH_TEST, a.depth);
+    en(GL_SCISSOR_TEST, a.scissor_on);
+    en(GL_CULL_FACE, a.cull);
+}
+#endif
+
 static void apply_state(const PixelState& st, int prim) {
     int xoff, yoff;
     scissor_offset(st.bp, xoff, yoff);
@@ -1891,7 +2260,18 @@ static void apply_state(const PixelState& st, int prim) {
     g_astat.applies++;
     // `same` means the previous application is still in GL and the program is unchanged.
     const bool same = g_applied.valid && key == g_applied.key;
+#ifdef __PS4__
+    // A program about to be built: record what GL has bound, and afterwards check whether
+    // building it changed any of it (Sony's compiler runs inside this context). Logged
+    // as [compile]; with tuning compile_restore=1 it is also put back.
+    const bool building = !same && !g_programs.count(key);
+    GlBindings before;
+    if (building) gl_bindings_read(before);
+#endif
     const Program* ready = same ? g_applied.pr : get_program(key);
+#ifdef __PS4__
+    if (building) gl_bindings_check(before);
+#endif
     // Its program is still being built: the draw is left out, and nothing applied, so
     // what GL holds is still what g_applied says.
     g_draw_skip = !ready;
@@ -2689,6 +3069,14 @@ static void copy_writeback(const EfbCopyCmd& c) {
 }
 
 static void do_efb_copy(const EfbCopyCmd& c) {
+#ifdef __PS4__
+    if (g_snap_file && g_snap_frame == g_present_count + 1)
+        fprintf(g_snap_file, "[copy] tex=%u dest=%08X fmt=%02X src=%u,%u %ux%u dst=%ux%u clear=%d depth=%d xfb=%d\n", c.tex_id, c.dest,
+                (unsigned)c.format, c.src_x, c.src_y, c.src_w, c.src_h, c.dst_w, c.dst_h, (int)c.clear, (int)c.depth, (int)c.to_xfb);
+    if (g_trace_file && g_trace_efb && !c.to_xfb && c.tex_id)
+        fprintf(g_trace_file, "[copy] tex=%u dest=%08X fmt=%02X src=%u,%u %ux%u dst=%ux%u clear=%d depth=%d\n", c.tex_id, c.dest,
+                (unsigned)c.format, c.src_x, c.src_y, c.src_w, c.src_h, c.dst_w, c.dst_h, (int)c.clear, (int)c.depth);
+#endif
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     set_logic_op_off();
@@ -2774,7 +3162,7 @@ static void do_efb_copy(const EfbCopyCmd& c) {
                 copydump_n++;
             }
         }
-        if (!reuse && old != g_textures.end()) glDeleteTextures(1, &old->second.tex);
+        if (!reuse && old != g_textures.end()) gl_delete_tex(old->second.tex);
         g_textures[c.tex_id] = t;
         glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
         glBindVertexArray(g_vao);
@@ -2937,6 +3325,27 @@ static Xfb* xfb_write(const EfbCopyCmd& c) {
     return &x;
 }
 
+#ifdef __PS4__
+// The snapshot frame is being presented: save it next to its log, and close the log.
+static void ps4_snap_finish(const EfbCopyCmd* efb, const Xfb* xfb, uint32_t xfb_w) {
+    if (!g_snap_file || g_present_count != g_snap_frame) return;
+    const char* dir = g_dump_dir;
+    const char* suffix = g_dump_suffix;
+    g_dump_dir = "/data/fzerogx";
+    g_dump_suffix = "_snap";
+    if (efb) dump_efb(*efb);
+    else if (xfb) dump_xfb(*xfb, xfb_w);
+    g_dump_dir = dir;
+    g_dump_suffix = suffix;
+    fclose(g_snap_file);
+    g_snap_file = nullptr;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "[snap] saved /data/fzerogx/frame_%05u_snap.png", g_snap_frame);
+    if (ps4_boot_trace) ps4_boot_trace(msg);
+    g_snap_frame = 0;
+}
+#endif
+
 static void present(const EfbCopyCmd& c) {
     // A copy that is part of a frame: into the XFB, and nothing to show unless it was the
     // last part.
@@ -2965,10 +3374,16 @@ static void present(const EfbCopyCmd& c) {
                                            (int)g_present_count <= range_hi);
     if (xfb) {
         if (g_dump_dir && g_dump_every && in_range && g_present_count % g_dump_every == 0) dump_xfb(*xfb, c.dst_w);
+#ifdef __PS4__
+        ps4_snap_finish(nullptr, xfb, c.dst_w);
+#endif
         blit_rect_to_output(xfb->tex, c.dst_w, xfb->h, 0, 0, c.dst_w, xfb->h);
         return;
     }
     if (g_dump_dir && g_dump_every && in_range && g_present_count % g_dump_every == 0) dump_efb(c);
+#ifdef __PS4__
+    ps4_snap_finish(&c, nullptr, 0);
+#endif
     blit_to_output(c, g_efb_color);
 }
 
@@ -4210,11 +4625,12 @@ static void evict_textures(const Batch& b) {
     for (uint32_t id : g_dead_pending) {
         auto it = g_textures.find(id);
         if (it != g_textures.end()) {
-            glDeleteTextures(1, &it->second.tex);
+            gl_delete_tex(it->second.tex);
             g_textures.erase(it);
         }
     }
     g_dead_pending = b.dead_textures;
+    gl_delete_tex_due();
 }
 
 // A batch's new textures. Where the GL is ES, all their texels go into one pixel unpack
@@ -4266,6 +4682,17 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
     double ms_tex = 0.0, ms_vbo = 0.0, ms_copy = 0.0;
     if (!again) {
         g_render_frame++;
+#ifdef __PS4__
+        if (do_present && !g_snap_file && g_snap_req.exchange(false)) {
+            g_snap_frame = g_present_count + 1;
+            char path[96];
+            snprintf(path, sizeof(path), "/data/fzerogx/snap_%05u.txt", g_snap_frame);
+            g_snap_file = fopen(path, "w");
+            char msg[128];
+            snprintf(msg, sizeof(msg), "[snap] %s %s", g_snap_file ? "logging frame to" : "CANNOT OPEN", path);
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+        }
+#endif
         const size_t n_dead = g_dead_pending.size();
         evict_textures(b);
         const double ms_evict = frametime_on() ? ms_since(t_start) : 0.0;
@@ -4281,14 +4708,48 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
         // A set the GPU has finished with; see g_vaos. The eye passes after this draw from
         // the same one, so a batch is still uploaded once however many views it is drawn
         // into.
+#ifdef __PS4__
+        if (g_ring_fence_on && glad_glFenceSync) {
+            // Everything issued so far -- the last batch's draws from the current set
+            // included -- is before this fence.
+            if (g_ring_fence[g_vertex_set]) glDeleteSync(g_ring_fence[g_vertex_set]);
+            g_ring_fence[g_vertex_set] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+#endif
         g_vertex_set = (g_vertex_set + 1) % kVertexRing;
+#ifdef __PS4__
+        if (g_ring_fence[g_vertex_set]) {
+            const auto tw = std::chrono::steady_clock::now();
+            const GLenum r = glClientWaitSync(g_ring_fence[g_vertex_set], GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (r == GL_TIMEOUT_EXPIRED) {
+                g_ring_waits++;
+                glClientWaitSync(g_ring_fence[g_vertex_set], GL_SYNC_FLUSH_COMMANDS_BIT, 200000000ull);  // 200 ms at most
+                g_ring_wait_ms += ms_since(tw);
+            }
+            glDeleteSync(g_ring_fence[g_vertex_set]);
+            g_ring_fence[g_vertex_set] = 0;
+        }
+        if (++g_ring_sets >= 600) {
+            // How often the GPU was still reading a set when it came round again: each of
+            // those would have been overwritten in use without the fence.
+            char msg[160];
+            snprintf(msg, sizeof(msg), "[ring] %u of %u vertex sets still in use by the GPU when reused (%.1f ms waited)%s",
+                     g_ring_waits, g_ring_sets, g_ring_wait_ms, g_ring_fence_on ? "" : " [fence off]");
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+            g_ring_waits = g_ring_sets = 0;
+            g_ring_wait_ms = 0;
+        }
+#endif
         g_vao = g_vaos[g_vertex_set][0];
         g_vbo = g_vbos[g_vertex_set];
         g_ebo = g_ebos[g_vertex_set];
         glBindVertexArray(g_vao);
         glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
-        glBufferData(GL_ARRAY_BUFFER, b.packed.size(), b.packed.data(), GL_STREAM_DRAW);
-        upload_indices(b);
+#ifdef __PS4__
+        if (g_pack_check) pack_check(b, g_present_count + 1);
+#endif
+        buffer_fill(GL_ARRAY_BUFFER, b.packed.data(), b.packed.size(), g_stage_vtx[g_vertex_set]);
+        upload_indices(b, g_vertex_set);
         ms_vbo = frametime_on() ? ms_since(t_start) - ms_tex : 0.0;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
@@ -4369,7 +4830,18 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                     skip_hi = dash ? atoi(dash + 1) : skip_lo;
                 }
             }
-            if (log_batch || (drawlog && g_present_count + 1 == drawlog)) {
+#ifdef __PS4__
+            // PS4: tex_trace=<addr> logs every draw sampling the texture at that address,
+            // in every frame, verbose, to /data/fzerogx/drawtrace.txt (DLOG).
+            const bool snapping = g_snap_file && g_snap_frame == g_present_count + 1;
+            const bool traced = snapping || ps4_draw_traced(b.states[c.state], g_present_count + 1);
+            FILE* const DLOG = snapping ? g_snap_file : traced ? g_trace_file : stderr;
+            if (traced && !snapping) fprintf(DLOG, "[frame %u] ", g_present_count + 1);
+#else
+            const bool traced = false;
+            FILE* const DLOG = stderr;
+#endif
+            if (traced || log_batch || (drawlog && g_present_count + 1 == drawlog)) {
                 const PixelState& st = b.states[c.state];
                 // The projection type and the view-space depth are what decide a draw's
                 // fate in an eye: a perspective batch is re-projected as world geometry,
@@ -4434,57 +4906,84 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                 // The projection's scales and offsets (XF 0x1020..0x1023) go with the box: a
                 // box is inside or outside a frustum only against the projection it was
                 // drawn with, and a frame may use several.
-                fprintf(stderr, "[draw] %d verts=%u st=%u texgens=%u proj=%c,%.4f,%.4f,%.4f,%.4f,%.6g,%.6g z=%.2f..%.2f x=%.2f..%.2f y=%.2f..%.2f band=%.5f..%.5f%s origin=%u slivers=%u%s",
+                fprintf(DLOG, "[draw] %d verts=%u st=%u texgens=%u proj=%c,%.4f,%.4f,%.4f,%.4f,%.6g,%.6g z=%.2f..%.2f x=%.2f..%.2f y=%.2f..%.2f band=%.5f..%.5f%s origin=%u slivers=%u%s",
                         draw_index, c.count, c.state, st.num_texgens,
                         (int)st.proj[6] == 0 ? 'p' : 'o', st.proj[0], st.proj[1], st.proj[2], st.proj[3], st.proj[4], st.proj[5],
                         zlo, zhi, xlo, xhi, ylo, yhi, band_lo, band_hi, st.clip_disable ? " noclip" : "",
                         at_origin, slivers, sliver_text.c_str());
-                if (st.tag) fprintf(stderr, " tag=%u", st.tag);   // set_draw_tag
-                if (slivers) fprintf(stderr, "\n       ");
+                if (st.tag) fprintf(DLOG, " tag=%u", st.tag);   // set_draw_tag
+                if (slivers) fprintf(DLOG, "\n       ");
                 // Each texture by id and, for a decoded one, by its content hash, which is
                 // the same in every run (TexData::hash); an EFB copy is starred.
                 for (int i = 0; i < 8; i++) {
                     if (!st.tex_id[i]) continue;
-                    if (st.tex_is_efb[i]) fprintf(stderr, " t%d=%u*", i, st.tex_id[i]);
-                    else fprintf(stderr, " t%d=%u[%016llx]", i, st.tex_id[i], (unsigned long long)render_texture_hash(st.tex_id[i]));
+                    if (st.tex_is_efb[i]) fprintf(DLOG, " t%d=%u*", i, st.tex_id[i]);
+                    else fprintf(DLOG, " t%d=%u[%016llx]", i, st.tex_id[i], (unsigned long long)render_texture_hash(st.tex_id[i]));
                 }
-                fprintf(stderr, "\n");
+#ifdef __PS4__
+                // Where on screen (EFB pixels, 640x528, y down) the draw's vertices land,
+                // through its projection and viewport; vertices behind the camera counted.
+                {
+                    const bool persp = (int)st.proj[6] == 0;
+                    float sx0 = 1e30f, sx1 = -1e30f, sy0 = 1e30f, sy1 = -1e30f;
+                    uint32_t behind = 0;
+                    for (uint32_t v = 0; v < c.count; v++) {
+                        const float* q = b.verts[b.indices[c.first + v]].pos;
+                        float nx, ny;
+                        if (persp) {
+                            if (q[2] >= -1e-4f) { behind++; continue; }
+                            nx = (st.proj[0] * q[0] + st.proj[1] * q[2]) / -q[2];
+                            ny = (st.proj[2] * q[1] + st.proj[3] * q[2]) / -q[2];
+                        } else {
+                            nx = st.proj[0] * q[0] + st.proj[1];
+                            ny = st.proj[2] * q[1] + st.proj[3];
+                        }
+                        const float sx = st.viewport[3] - 342.0f + nx * st.viewport[0];
+                        const float sy = st.viewport[4] - 342.0f + ny * st.viewport[1];
+                        sx0 = std::min(sx0, sx); sx1 = std::max(sx1, sx);
+                        sy0 = std::min(sy0, sy); sy1 = std::max(sy1, sy);
+                    }
+                    if (sx0 <= sx1) fprintf(DLOG, " scr=%.0f..%.0f,%.0f..%.0f", sx0, sx1, sy0, sy1);
+                    if (behind) fprintf(DLOG, " behind=%u", behind);
+                }
+#endif
+                fprintf(DLOG, "\n");
                 // GCN_DRAWLOG_VERBOSE=1 adds the TEV setup -- stage count, each stage's
                 // order, colour and alpha combiners and konst selectors, the colour
                 // registers and konsts -- and the first few vertices, so a draw's shading
                 // can be read off without a shader dump.
-                static const bool verbose = getenv("GCN_DRAWLOG_VERBOSE") != nullptr;
-                if (verbose) {
+                static const bool verbose_env = getenv("GCN_DRAWLOG_VERBOSE") != nullptr;
+                if (verbose_env || traced) {
                     const uint32_t* bp = st.bp;
                     const uint32_t nstages = ((bp[0] >> 10) & 15) + 1;
-                    fprintf(stderr, "        genmode=%06X stages=%u colors=%u", bp[0], nstages, st.num_colors);
+                    fprintf(DLOG, "        genmode=%06X stages=%u colors=%u", bp[0], nstages, st.num_colors);
                     for (uint32_t i = 0; i < nstages; i++)
-                        fprintf(stderr, "\n        st%u order=%06X cenv=%06X aenv=%06X ksel=%06X", i,
+                        fprintf(DLOG, "\n        st%u order=%06X cenv=%06X aenv=%06X ksel=%06X", i,
                                 bp[0x28 + i / 2], bp[0xC0 + 2 * i], bp[0xC1 + 2 * i], bp[0xF6 + i / 2]);
-                    fprintf(stderr, "\n        alphafunc=%06X zmode=%06X blend=%06X dstalpha=%06X pecntrl=%06X", bp[0xF3], bp[0x40], bp[0x41], bp[0x42], bp[0x43]);
+                    fprintf(DLOG, "\n        alphafunc=%06X zmode=%06X blend=%06X dstalpha=%06X pecntrl=%06X", bp[0xF3], bp[0x40], bp[0x41], bp[0x42], bp[0x43]);
                     // The indirect stages: the matrices (BP 0x06-0x0E), the coordinate
                     // scales (0x25-0x26), the stage references (0x27) and each TEV
                     // stage's indirect command (0x10-0x1F).
                     if (((bp[0] >> 16) & 7) != 0) {
-                        fprintf(stderr, "\n        indmtx=");
-                        for (int i = 0; i < 9; i++) fprintf(stderr, "%06X%s", bp[0x06 + i], i == 8 ? "" : ",");
-                        fprintf(stderr, " indcs=%06X,%06X iref=%06X indcmd=", bp[0x25], bp[0x26], bp[0x27]);
-                        for (uint32_t i = 0; i < nstages; i++) fprintf(stderr, "%06X%s", bp[0x10 + i], i + 1 == nstages ? "" : ",");
+                        fprintf(DLOG, "\n        indmtx=");
+                        for (int i = 0; i < 9; i++) fprintf(DLOG, "%06X%s", bp[0x06 + i], i == 8 ? "" : ",");
+                        fprintf(DLOG, " indcs=%06X,%06X iref=%06X indcmd=", bp[0x25], bp[0x26], bp[0x27]);
+                        for (uint32_t i = 0; i < nstages; i++) fprintf(DLOG, "%06X%s", bp[0x10 + i], i + 1 == nstages ? "" : ",");
                     }
-                    fprintf(stderr, "\n        viewport=%.1f,%.1f,%.1f %.1f,%.1f,%.1f scissor=%06X %06X offset=%06X", st.viewport[0],
+                    fprintf(DLOG, "\n        viewport=%.1f,%.1f,%.1f %.1f,%.1f,%.1f scissor=%06X %06X offset=%06X", st.viewport[0],
                             st.viewport[1], st.viewport[2], st.viewport[3], st.viewport[4], st.viewport[5], bp[0x20], bp[0x21], bp[0x59]);
                     // Each bound map's mode register (wrap, filters, LOD bias): BP 0x80-0x83
                     // and 0xA0-0xA3 for maps 0-3 and 4-7.
-                    fprintf(stderr, "\n       ");
+                    fprintf(DLOG, "\n       ");
                     for (int i = 0; i < 8; i++)
-                        if (st.tex_id[i]) fprintf(stderr, " mode%d=%06X", i, bp[i < 4 ? 0x80 + i : 0xA0 + (i - 4)]);
+                        if (st.tex_id[i]) fprintf(DLOG, " mode%d=%06X", i, bp[i < 4 ? 0x80 + i : 0xA0 + (i - 4)]);
                     // Each map's image format (BP 0x88-0x8B, 0xA8-0xAB), and for an EFB copy
                     // the format it was copied in and the palette it is read through.
                     for (int i = 0; i < 8; i++) {
                         if (!st.tex_id[i]) continue;
-                        fprintf(stderr, " fmt%d=%u", i, (bp[i < 4 ? 0x88 + i : 0xA8 + (i - 4)] >> 20) & 15);
+                        fprintf(DLOG, " fmt%d=%u", i, (bp[i < 4 ? 0x88 + i : 0xA8 + (i - 4)] >> 20) & 15);
                         if (st.tex_is_efb[i])
-                            fprintf(stderr, "(copy %02X%s)", st.tex_efb_fmt[i],
+                            fprintf(DLOG, "(copy %02X%s)", st.tex_efb_fmt[i],
                                     st.tex_pal[i] ? (st.tex_pal_bits[i] == 8 ? " pal8" : " pal4") : "");
                     }
                     // Fog (BP 0xEE-0xF2): the type as GXSetFog takes it (2 linear, 4 exp, 5
@@ -4496,24 +4995,24 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                     const uint32_t fogsel = ((bp[0xF1] >> 21) & 7) | (((bp[0xF1] >> 20) & 1) << 3);
                     if ((fogsel & 7) >= 2) {
                         const float fa = fog_float(bp[0xEE]), fc = fog_float(bp[0xF1]);
-                        fprintf(stderr, "\n        fog type=%u a=%g bmag=%u bshift=%u c=%g color=%06X", fogsel, fa,
+                        fprintf(DLOG, "\n        fog type=%u a=%g bmag=%u bshift=%u c=%g color=%06X", fogsel, fa,
                                 bp[0xEF] & 0xFFFFFF, bp[0xF0] & 0x1F, fc, bp[0xF2] & 0xFFFFFF);
                         if (!(fogsel & 8) && fa != 0.0f) {
                             const float range = -st.proj[5] / fa;
-                            fprintf(stderr, " (start %g end %g)", fc * range, fc * range + range);
+                            fprintf(DLOG, " (start %g end %g)", fc * range, fc * range + range);
                         }
                     }
                     for (int r = 0; r < 4; r++)
-                        fprintf(stderr, "\n        reg%d=%08X %08X  konst%d=%08X %08X", r, st.tev_reg[r][0], st.tev_reg[r][1],
+                        fprintf(DLOG, "\n        reg%d=%08X %08X  konst%d=%08X %08X", r, st.tev_reg[r][0], st.tev_reg[r][1],
                                 r, st.tev_konst[r][0], st.tev_konst[r][1]);
                     for (uint32_t v = 0; v < c.count && v < 24; v++) {
                         const uint32_t ix = b.indices[c.first + v];
                         const GpuVertex& gv = b.verts[ix];
-                        fprintf(stderr, "\n        i%u=%u pos=%.1f,%.1f,%.1f col0=%02X%02X%02X%02X col1=%02X%02X%02X%02X uv0=%.3f,%.3f,%.3f", v, ix,
+                        fprintf(DLOG, "\n        i%u=%u pos=%.1f,%.1f,%.1f col0=%02X%02X%02X%02X col1=%02X%02X%02X%02X uv0=%.3f,%.3f,%.3f uv1=%.3f,%.3f,%.3f", v, ix,
                                 gv.pos[0], gv.pos[1], gv.pos[2], gv.col[0][0], gv.col[0][1], gv.col[0][2], gv.col[0][3],
-                                gv.col[1][0], gv.col[1][1], gv.col[1][2], gv.col[1][3], gv.tex[0][0], gv.tex[0][1], gv.tex[0][2]);
+                                gv.col[1][0], gv.col[1][1], gv.col[1][2], gv.col[1][3], gv.tex[0][0], gv.tex[0][1], gv.tex[0][2], gv.tex[1][0], gv.tex[1][1], gv.tex[1][2]);
                     }
-                    fprintf(stderr, "\n");
+                    fprintf(DLOG, "\n");
                 }
             }
             const int this_draw = draw_index++;
@@ -4522,6 +5021,18 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
             // the water surface that the game tints submerged geometry with. Unlike a draw
             // index this is stable from frame to frame, which matters because the game's
             // timebase is wall-clock driven and frame N is not the same moment twice.
+#ifdef __PS4__
+            // tuning hide_efbfmt=<hex>: drop the draws reading an EFB copy made in that
+            // format (EfbCopyCmd::format, +0x10 for an intensity copy) -- 10 is the cars'
+            // shadows, 5 the racer portraits.
+            if (g_hide_efbfmt >= 0) {
+                const PixelState& st = b.states[c.state];
+                bool drop = false;
+                for (int i = 0; i < 8; i++)
+                    if (st.tex_id[i] && st.tex_is_efb[i] && st.tex_efb_fmt[i] == (uint32_t)g_hide_efbfmt) drop = true;
+                if (drop) break;
+            }
+#endif
             static const bool no_efbtex = getenv("GCN_NO_EFBTEX") != nullptr;
             if (no_efbtex) {
                 const PixelState& st = b.states[c.state];
@@ -4560,7 +5071,7 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
                 glUniform4fv(g_applied.pr->u_zplane, 1, g_zplane);
             }
             Cmd merged = c;
-            if (merged.prim == 0 && !zfreeze && g_hide.empty() && (!leave_out || (*leave_out).empty()) && !no_comp && !only_comp && !complog && !no_efbtex) {
+            if (g_coalesce && merged.prim == 0 && !zfreeze && g_hide.empty() && (!leave_out || (*leave_out).empty()) && !no_comp && !only_comp && !complog && !no_efbtex) {
                 while (ci + 1 < b.cmds.size()) {
                     const Cmd& nx = b.cmds[ci + 1];
                     if (nx.type != CmdType::Draw || nx.state != merged.state || nx.prim != 0) break;
