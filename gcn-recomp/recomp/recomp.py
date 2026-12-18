@@ -8,6 +8,7 @@ patches.txt, special_calls.txt, idle.txt and steps.txt (any may be absent).
 """
 import collections
 import os
+import re
 import struct
 import sys
 
@@ -187,6 +188,67 @@ def translate_reloc(pc, i, reloc):
     if not n:
         sys.exit(f'error: {pc:08X}: no immediate to relocate in {code}')
     return code
+
+
+# --- Guest registers in locals (PS4 performance) --------------------------------------
+# The generated code keeps the guest's registers in the CPU struct, and every store to
+# guest memory goes through a pointer the compiler must assume can alias it, so after each
+# store every register the function goes on to use is loaded from memory again. A function
+# that calls nothing (no other guest function, no runtime helper that takes the CPU) and
+# has no loop (so never reaches IRQ_CHECK, where an interrupt may switch threads) cannot
+# have its registers looked at by anyone else while it runs. For those, the registers it
+# uses are copied into locals at the top and the ones it writes copied back at each return.
+# GCN_LOCAL_REGS=0 in the environment at configure time turns this off.
+_LOCAL_REGS = os.environ.get('GCN_LOCAL_REGS', '1') != '0'
+_re_r = re.compile(r'c->r\[(\d+)\]')
+_re_f = re.compile(r'c->f\[(\d+)\]')
+_re_p = re.compile(r'c->ps1\[(\d+)\]')
+_re_psq = re.compile(r'psq_(load|store)\(c, (.+?), (\d+), (\d), (\d)\)')
+_re_w_r = re.compile(r'c->r\[(\d+)\]\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
+_re_w_f = re.compile(r'c->f\[(\d+)\](?:\.[du])?\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
+_re_w_p = re.compile(r'c->ps1\[(\d+)\]\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
+_re_bad = re.compile(r'\(c[,)]|IRQ_CHECK|IDLE_CHECK|GCN_SETJMP|&c->|\bc\s*[,)]')
+local_regs_count = [0, 0]
+
+def localize(lines):
+    """lines: a function's body (instruction lines, labels). Returns the rewritten body,
+    or None to keep it as it is."""
+    text = '\n'.join(lines)
+    if 'RET()' not in text:
+        return None
+    # psq_load/psq_store take the CPU and a register number; they become macros on locals.
+    psq = _re_psq.findall(text)
+    body = _re_psq.sub(lambda m: f'PSQ_{m.group(1).upper()}_L(c, {m.group(2)}, {m.group(3)}, '
+                                 f'_f{m.group(3)}.d, _p{m.group(3)}, {m.group(4)}, {m.group(5)}, _q{m.group(5)})', text)
+    qs = sorted({int(g) for _k, _e, _n, _w, g in psq})
+    if _re_bad.search(body.replace('PSQ_LOAD_L(c,', '').replace('PSQ_STORE_L(c,', '')):
+        return None
+    rs = set(map(int, _re_r.findall(text)))
+    fs = set(map(int, _re_f.findall(text)))
+    ps = set(map(int, _re_p.findall(text)))
+    wr = set(map(int, _re_w_r.findall(text)))
+    wf = set(map(int, _re_w_f.findall(text)))
+    wp = set(map(int, _re_w_p.findall(text)))
+    for kind, _ea, n, _w, _g in psq:
+        n = int(n)
+        fs.add(n); ps.add(n)
+        if kind == 'load':
+            wf.add(n); wp.add(n)
+    if not (rs or fs or ps):
+        return None
+    body = _re_r.sub(lambda m: f'_r{m.group(1)}', body)
+    body = _re_f.sub(lambda m: f'_f{m.group(1)}', body)
+    body = _re_p.sub(lambda m: f'_p{m.group(1)}', body)
+    wb = ' '.join([f'c->r[{n}] = _r{n};' for n in sorted(wr)] +
+                  [f'c->f[{n}] = _f{n};' for n in sorted(wf)] +
+                  [f'c->ps1[{n}] = _p{n};' for n in sorted(wp)])
+    body = body.replace('RET();', '{ ' + wb + ' RET(); }')
+    pro = ('\t' + ' '.join([f'uint32_t _r{n} = c->r[{n}];' for n in sorted(rs)] +
+                           [f'FPR _f{n} = c->f[{n}];' for n in sorted(fs)] +
+                           [f'double _p{n} = c->ps1[{n}];' for n in sorted(ps)] +
+                           [f'const uint32_t _q{n} = c->gqr[{n}];' for n in qs]) + ' /* registers in locals */')
+    local_regs_count[0] += 1
+    return [pro] + body.split('\n')
 
 
 def main():
@@ -504,7 +566,13 @@ def main():
             else:
                 out.append(f'void {body_name}(CPU* c) {{')
                 out.append(f'\tENTER(0x{f.addr:08X}u);')
+            _body_at = len(out)
             emit_body(f, out)
+            local_regs_count[1] += 1
+            if _LOCAL_REGS and not multi:
+                _new = localize(out[_body_at:])
+                if _new is not None:
+                    out[_body_at:] = _new
             out.append('}')
             if multi:
                 for e in f.entries:
@@ -558,6 +626,7 @@ def main():
         'set(RECOMP_SOURCES\n' + '\n'.join(f'  ${{RECOMP_GEN_DIR}}/{f}' for f in files + ['recomp_table.c']) + '\n)\n')
 
     print(f'functions: {len(funcs)}  jumptable targets: {jt_count}  extra indirect targets: {extra_targets}', file=sys.stderr)
+    print(f'registers in locals: {local_regs_count[0]} of {local_regs_count[1]} functions', file=sys.stderr)
     for k, v in stats.items():
         print(f'  {k}: {v}', file=sys.stderr)
     if unimpl:

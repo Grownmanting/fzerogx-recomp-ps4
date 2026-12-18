@@ -605,7 +605,11 @@ void texture_take_dead(std::vector<uint32_t>& out) {
 static size_t g_max_cache = 650, g_max_copies = 512;   // 96 left cars black and the HUD missing
 // PS4 diagnostics: textures at these addresses decode as fully transparent (tuning.txt
 // tex_hide=8147F0A0), to tell whether a stray effect is drawn from one of them.
+#ifdef __PS4__
 void texture_hide(uint32_t addr) { g_tex_hide.insert(addr & 0x03FFFFFFu); }
+#else
+void texture_hide(uint32_t) {}
+#endif
 
 void texture_set_limits(int cache, int copies) {
     if (cache > 0) g_max_cache = (size_t)cache;

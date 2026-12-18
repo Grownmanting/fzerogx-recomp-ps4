@@ -436,6 +436,14 @@ bool plat_readable(const char* path) { return path && *path && access(path, R_OK
 
 bool plat_replace_file(const char* from, const char* to) { return rename(from, to) == 0; }
 
+struct PlatFile { int fd; };
+
+PlatFile* plat_open_read(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return nullptr;
+    return new PlatFile{fd};
+}
+
 #endif  // _WIN32 / __ORBIS__ / POSIX
 
 #if !defined(_WIN32)

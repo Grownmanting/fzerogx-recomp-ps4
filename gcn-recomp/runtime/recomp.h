@@ -11,7 +11,16 @@
 #ifndef GCN_PS4_SAFE_CPU
 #define GCN_PS4_SAFE_CPU 0
 #endif
-#if defined(__PS4__) && !GCN_PS4_SAFE_CPU
+/* The PS4's versions of the macros the generated code is made of. A desktop build for
+   profile-guided optimisation (pgo-ps4.sh, GCN_PGO_GENERATE) defines GCN_PS4_CODEGEN_HOST
+   to compile the game exactly as the PS4 does, so the profile it records fits the PS4's
+   code function for function. */
+#if defined(__PS4__) || defined(GCN_PS4_CODEGEN_HOST)
+#define GCN_PS4_CODEGEN 1
+#else
+#define GCN_PS4_CODEGEN 0
+#endif
+#if GCN_PS4_CODEGEN && !GCN_PS4_SAFE_CPU
 #define fma(a, b, c) ((a) * (b) + (c))
 #endif
 #include <setjmp.h>
@@ -452,7 +461,7 @@ void rels_linked(uint32_t module_info);
 void rels_unlinked(uint32_t module_info);
 
 void call_indirect(CPU* c, uint32_t addr);
-#ifdef __PS4__
+#if GCN_PS4_CODEGEN
 typedef struct { uint32_t addr; uint32_t pad; RecompFn fn; } CiEntry;
 extern GCN_HIDDEN CiEntry g_ci_cache[256];
 static inline __attribute__((always_inline)) void call_indirect_fast(CPU* c, uint32_t addr) {
@@ -528,6 +537,23 @@ static inline __attribute__((always_inline)) void psq_store(CPU* c, uint32_t ea,
     }
     psq_store_slow(c, ea, frs, w, gqr);
 }
+/* psq_load/psq_store on registers held in locals (recomp.py, localize): F and P are the
+   locals for register N's two halves; anything but a plain float on a fast address goes
+   through the CPU struct and the usual path. */
+#define PSQ_LOAD_L(c, EA, N, F, P, W, G, GV) do { const uint32_t _ea = (EA); \
+    if (LIKELY((((GV) >> 16) & 7) < 4 && GCN_FAST_ADDR(_ea))) { \
+        const uint8_t* _pp = GCN_FAST_PTR(_ea); uint32_t _vv; float _ff; \
+        memcpy(&_vv, _pp, 4); _vv = GCN_BSWAP32(_vv); memcpy(&_ff, &_vv, 4); (F) = (double)_ff; \
+        if (W) (P) = 1.0; \
+        else { memcpy(&_vv, _pp + 4, 4); _vv = GCN_BSWAP32(_vv); memcpy(&_ff, &_vv, 4); (P) = (double)_ff; } \
+    } else { psq_load_slow((c), _ea, (N), (W), (G)); (F) = (c)->f[N].d; (P) = (c)->ps1[N]; } } while (0)
+#define PSQ_STORE_L(c, EA, N, F, P, W, G, GV) do { const uint32_t _ea = (EA); \
+    if (LIKELY(((GV) & 7) < 4 && GCN_FAST_ADDR(_ea))) { \
+        GCN_WATCHED(_ea); \
+        uint8_t* _pp = GCN_FAST_PTR(_ea); float _ff = (float)(F); uint32_t _vv; \
+        memcpy(&_vv, &_ff, 4); _vv = GCN_BSWAP32(_vv); memcpy(_pp, &_vv, 4); \
+        if (!(W)) { _ff = (float)(P); memcpy(&_vv, &_ff, 4); _vv = GCN_BSWAP32(_vv); memcpy(_pp + 4, &_vv, 4); } \
+    } else { (c)->f[N].d = (F); (c)->ps1[N] = (P); psq_store((c), _ea, (N), (W), (G)); } } while (0)
 jmp_buf* hle_context_jmpbuf(CPU* c);
 
 /* The guest clock. Every backward branch in recompiled code passes through IRQ_CHECK,
@@ -539,7 +565,7 @@ jmp_buf* hle_context_jmpbuf(CPU* c);
 extern volatile uint64_t g_vcount;
 extern volatile uint64_t g_vlimit;
 void irq_poll(CPU* c);
-#if defined(__PS4__) && !GCN_PS4_SAFE_CPU
+#if GCN_PS4_CODEGEN && !GCN_PS4_SAFE_CPU
 #define IRQ_CHECK() do {     uint64_t _vc = ++g_vcount;     if (UNLIKELY((_vc & 31u) == 0 && _vc >= g_vlimit)) irq_poll(c); } while (0)
 #else
 #define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)

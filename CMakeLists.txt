@@ -22,6 +22,13 @@ if(PS4)
   string(REPLACE " -lSceNet" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 endif()
 
+option(GCN_PGO_GENERATE "Desktop benchmark instrumented for a PS4 PGO profile" OFF)
+option(GCN_NO_PGO "Ignore fzerogx.profdata in a PS4 build" OFF)
+if(GCN_PGO_GENERATE AND NOT PS4)
+  add_compile_options(-fprofile-instr-generate -DGCN_PS4_CODEGEN_HOST=1 -DGCN_PGO_GENERATE=1)
+  add_link_options(-fprofile-instr-generate)
+endif()
+
 add_subdirectory(gcn-recomp)
 gcn_enable_languages()
 
@@ -82,9 +89,18 @@ if(PS4 AND GCN_HAVE_GAME_ISO)
     GCN_MEM_BASE=0x2000000000ULL)
 
   set_target_properties(game_recomp fzerogx PROPERTIES POSITION_INDEPENDENT_CODE OFF)
-  target_compile_options(fzerogx PRIVATE ${GCN_RUNTIME_WARNINGS} -fPIE -fomit-frame-pointer -O3 -flto=thin -ffp-contract=fast -fno-math-errno -fno-trapping-math)
-  target_compile_options(game_recomp PRIVATE -fPIE -fomit-frame-pointer -O3 -flto=thin -ffp-contract=fast -fno-math-errno -fno-trapping-math)
+  target_compile_options(fzerogx PRIVATE ${GCN_RUNTIME_WARNINGS} -fPIE -fomit-frame-pointer -march=btver2 -O3 -flto=thin -ffp-contract=fast -fno-math-errno -fno-trapping-math)
+  target_compile_options(game_recomp PRIVATE -fPIE -fomit-frame-pointer -march=btver2 -O3 -flto=thin -ffp-contract=fast -fno-math-errno -fno-trapping-math)
   target_link_options(fzerogx PRIVATE -flto=thin)
+  if(EXISTS ${CMAKE_SOURCE_DIR}/fzerogx.profdata AND NOT GCN_NO_PGO)
+    set(_pgo -fprofile-instr-use=${CMAKE_SOURCE_DIR}/fzerogx.profdata
+        -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
+    target_compile_options(game_recomp PRIVATE ${_pgo})
+    target_compile_options(fzerogx PRIVATE ${_pgo})
+    message(STATUS "PGO: optimising with fzerogx.profdata")
+  else()
+    message(STATUS "PGO: off (no fzerogx.profdata, or GCN_NO_PGO)")
+  endif()
   target_link_options(fzerogx PRIVATE -Wl,-z,relro,-z,now)
 
 

@@ -51,6 +51,10 @@ static void on_fault(const void* fault_addr, int code) {
     plat_exit_now(1);
 }
 
+#ifdef GCN_PGO_GENERATE
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 int main(int argc, char** argv) {
     std::string iso = GCN_DEFAULT_ISO;
     int seconds = 30;
@@ -167,6 +171,12 @@ int main(int argc, char** argv) {
     fflush(stdout);
 
     host_profile_dump();
+#ifdef GCN_PGO_GENERATE
+    // An instrumented build (pgo-ps4.sh) writes its profile at exit, which _exit skips.
+    if (__llvm_profile_write_file() == 0) printf("PGO profile written\n");
+    else printf("PGO profile NOT written\n");
+    fflush(stdout);
+#endif
     // Guest threads are still running in longjmp-based contexts; don't unwind them.
     plat_exit_now(0);
 }

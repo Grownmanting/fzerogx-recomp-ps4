@@ -154,17 +154,25 @@ static inline void fn_cache_put(uint32_t addr, RecompFn fn) {
 
 #undef call_indirect
 extern "C" uint32_t g_vcount_batch = 0;
+#if GCN_PS4_CODEGEN
 extern "C" CiEntry g_ci_cache[256] = {};
+#endif
 
 static inline void ci_cache_put(uint32_t addr, RecompFn fn) {
+#if GCN_PS4_CODEGEN
     CiEntry& e = g_ci_cache[((addr >> 2) ^ (addr >> 10)) & 255u];
     e.addr = addr;
     e.fn = fn;
+#else
+    (void)addr; (void)fn;
+#endif
 }
 
 extern "C" void recomp_invalidate_range(uint32_t base, uint32_t size) {
     if (!size) return;
+#if GCN_PS4_CODEGEN
     memset(g_ci_cache, 0, sizeof(g_ci_cache));
+#endif
     uint32_t end = base + size;
     for (uint32_t a = base & ~3u; a < end; a += 4) {
         RecompFn* b = g_fn_buckets[a >> 20];
@@ -176,7 +184,7 @@ extern "C" void call_indirect(CPU* c, uint32_t addr) {
     if (!(addr & 3)) {
         RecompFn fn = fn_lookup(addr);
         if (fn) {
-#ifdef __PS4__
+#if GCN_PS4_CODEGEN
             ci_cache_put(addr, fn);
 #endif
             fn(c); return;
@@ -186,7 +194,7 @@ extern "C" void call_indirect(CPU* c, uint32_t addr) {
         if (canon == addr && modules_bind(addr)) canon = modules_canon(addr);
         if (canon != addr && (fn = fn_lookup(canon))) {
             fn_cache_put(addr, fn);
-#ifdef __PS4__
+#if GCN_PS4_CODEGEN
             ci_cache_put(addr, fn);
 #endif
             fn(c); return;
@@ -195,7 +203,7 @@ extern "C" void call_indirect(CPU* c, uint32_t addr) {
         canon = rels_canon(addr);
         if (canon != addr && (fn = fn_lookup(canon))) {
             fn_cache_put(addr, fn);
-#ifdef __PS4__
+#if GCN_PS4_CODEGEN
             ci_cache_put(addr, fn);
 #endif
             fn(c); return;

@@ -1963,11 +1963,13 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
                          (unsigned long long)(sum_draws / ft_frames), (unsigned long long)(sum_verts / ft_frames),
                          (unsigned long long)(sum_tex_kb / ft_frames), queue_depth());
                 if (ps4_boot_trace) ps4_boot_trace(buf);
+#ifdef __PS4__
                 if (const uint32_t nbad = g_bad_vtx.exchange(0)) {
                     std::lock_guard<std::mutex> lk(g_bad_mutex);
                     snprintf(buf, sizeof(buf), "[badvtx] %u bad vertex positions in the last 60 frames; first: %s", nbad, g_bad_sample);
                     if (ps4_boot_trace) ps4_boot_trace(buf);
                 }
+#endif
                 ft_frames = 0; sum_int = sum_fe = sum_tex = 0; sum_draws = sum_verts = sum_tex_kb = 0;
             }
             g_last_present = now;
