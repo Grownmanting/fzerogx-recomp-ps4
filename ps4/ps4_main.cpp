@@ -362,6 +362,14 @@ int main(int, char**) {
                     if (ps4_boot_trace) ps4_boot_trace(hm);
                     continue;
                 }
+                int prebuild;
+                if (sscanf(line, " shader_prebuild = %d", &prebuild) == 1) {
+                    gx::render_set_shader_prebuild(prebuild);
+                    char pm[64];
+                    snprintf(pm, sizeof(pm), "[tuning] shader_prebuild %d", prebuild);
+                    if (ps4_boot_trace) ps4_boot_trace(pm);
+                    continue;
+                }
                 int vbo_floor;
                 if (sscanf(line, " vbo_floor_mb = %d", &vbo_floor) == 1) {
                     gx::render_set_vbo_floor_mb(vbo_floor);

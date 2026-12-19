@@ -296,7 +296,14 @@ static GLuint g_efb_fbo, g_efb_color, g_efb_depth;
 // frame's eyes; three sets took it to 4.9 ms, the same as at the old size. The GPU runs
 // at most a frame or two behind, so three is enough. g_vao, g_vbo and g_ebo are the set
 // in use; execute_batch moves them on.
+#ifdef __PS4__
+// Three on the PS4: each set's buffers are allocated at full size up front there (see
+// g_vbo_floor), and the fence shows the GPU done with a set long before it comes round
+// again even at six -- so three keep the memory, which textures need, down.
+static constexpr int kVertexRing = 3;
+#else
 static constexpr int kVertexRing = 6;
+#endif
 //
 // Each set's vertex buffer holds the batch's packed vertices (Batch::packed), a region per
 // texture coordinate count, so each set has a vertex array per count over the same two
@@ -328,11 +335,12 @@ static void setup_vaos(int r) {
 }
 static bool g_buf_grown = false;   // buffer_fill reallocated a buffer of the current set
 // The first size of each vertex buffer (indices get a quarter of it); tuning vbo_floor_mb.
-// 10 MB, against about 4.5 MB in the busiest race frames: a buffer that has to grow during
+// 8 MB, against about 4.5 MB in the busiest race frames: a buffer that has to grow during
 // play is what brought the shards back (growth at the track preview, shards half a second
 // later, even with the GPU finished first and the VAOs pointed at the new storage); with
-// room from the start there is no growth after boot and no shards.
-static size_t g_vbo_floor = 10u << 20;
+// room from the start there is no growth after boot and no shards. (10 MB in six sets
+// left menu pictures missing: graphics memory ran short for textures.)
+static size_t g_vbo_floor = 8u << 20;
 void render_set_vbo_floor_mb(int mb) { if (mb > 0) g_vbo_floor = (size_t)mb << 20; }
 static int g_vertex_set = 0;
 // PS4: a fence after each set's last draws, waited on before the set is filled again.
@@ -937,6 +945,21 @@ static bool cache_next(const uint8_t*& p, const uint8_t* end, CacheRecord& r) {
     return true;
 }
 
+#ifdef __PS4__
+// Shaders built at boot (tuning shader_prebuild=N): Sony's driver keeps no compiled
+// programs between runs and takes about 220 ms to build one, so every shader the game meets
+// for the first time in a session froze it that long -- several at a race start, more in
+// the race. The cache file lists every shader built in earlier sessions, once per session
+// that built it; the N seen in the most sessions are built during startup instead, before
+// the game runs (about 0.22 s each, on a black screen).
+static int g_prebuild = 1000;   // all of them by default; tuning shader_prebuild=0 turns it off
+void render_set_shader_prebuild(int n) { g_prebuild = n > 0 ? n : 0; }
+// Canonical key -> (sessions it was built in, order first seen), filled while the file is read.
+static std::unordered_map<ShaderKey, std::pair<int, int>, ShaderKeyHash> g_prebuild_seen;
+static void shacc_compiled();
+static void ps4_prebuild();
+#endif
+
 static void shader_cache_open() {
     CacheLoad& L = g_cache_load;
     L = CacheLoad{};
@@ -985,6 +1008,13 @@ static void shader_cache_open() {
             L.total++;
             canonicalize_shader_key(r.k);
             have.insert(r.k);
+#ifdef __PS4__
+            {
+                auto it = g_prebuild_seen.find(r.k);
+                if (it == g_prebuild_seen.end()) g_prebuild_seen.emplace(r.k, std::make_pair(1, (int)g_prebuild_seen.size()));
+                else it->second.first++;
+            }
+#endif
             // Whether the stored binaries will be taken, judged by the first: they all
             // go together, with the driver or with a change to the shaders.
             if (!checked && L.same_driver && r.len) {
@@ -1167,9 +1197,59 @@ bool render_shader_cache_step(double budget_ms, int* done, int* total) {
     return !L.active;
 }
 
+#ifdef __PS4__
+static void ps4_prebuild() {
+    // Whether the driver would take compiled shaders back (glShaderBinary/glProgramBinary):
+    // if it does, the startup build could load stored binaries instead of compiling.
+    {
+        GLint ns = 0, np = 0;
+        glGetIntegerv(GL_NUM_SHADER_BINARY_FORMATS, &ns);
+        glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &np);
+        char msg[200];
+        int n = snprintf(msg, sizeof(msg), "[shaders] driver binary formats: %d for shaders, %d for programs", ns, np);
+        if (ns > 0 && ns < 16) {
+            GLint f[16] = {};
+            glGetIntegerv(GL_SHADER_BINARY_FORMATS, f);
+            n += snprintf(msg + n, sizeof(msg) - n, " (shader formats:");
+            for (int i = 0; i < ns && n < (int)sizeof(msg) - 12; i++) n += snprintf(msg + n, sizeof(msg) - n, " 0x%X", f[i]);
+            n += snprintf(msg + n, sizeof(msg) - n, ")");
+        }
+        if (ps4_boot_trace) ps4_boot_trace(msg);
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+    if (!g_prebuild || g_prebuild_seen.empty()) { g_prebuild_seen.clear(); return; }
+    std::vector<std::pair<std::pair<int, int>, ShaderKey>> order;
+    order.reserve(g_prebuild_seen.size());
+    for (auto& kv : g_prebuild_seen) order.push_back({{-kv.second.first, kv.second.second}, kv.first});
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    const auto t0 = std::chrono::steady_clock::now();
+    int built = 0, failed = 0;
+    for (auto& e : order) {
+        if (built + failed >= g_prebuild || g_shacc_compiles >= g_shacc_cap) break;
+        const ShaderKey& k = e.second;
+        if (g_programs.count(k)) continue;
+        g_shacc_compiles++;
+        std::string src = gen_pixel_shader(k);
+        GLuint prog = build_program(k, src, nullptr, 0, 0);
+        if (!prog) { failed++; continue; }
+        register_program(k, prog);
+        if (g_shacc_release && glad_glReleaseShaderCompiler) glReleaseShaderCompiler();
+        built++;
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "[shaders] built %d of the %zu known shaders at startup in %.1f s (%d failed; compile count %d of cap %d)",
+             built, order.size(), ms_since(t0) / 1000.0, failed, g_shacc_compiles, g_shacc_cap);
+    if (ps4_boot_trace) ps4_boot_trace(msg);
+    g_prebuild_seen.clear();
+}
+#endif
+
 // Called once from render_init.
 static void shader_cache_load() {
     shader_cache_open();
+#ifdef __PS4__
+    ps4_prebuild();
+#endif
     if (!g_cache_deferred) render_shader_cache_step(1e30, nullptr, nullptr);
 }
 

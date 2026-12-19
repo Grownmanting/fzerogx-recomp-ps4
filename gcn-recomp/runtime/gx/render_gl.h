@@ -32,7 +32,8 @@ void render_set_tex_storage(bool on);
 // objects, to the calling thread; async_compile turns them on (tuning async_compile).
 void render_set_compile_context(bool (*make_current)());
 void render_set_async_compile(bool on);
-void render_set_vbo_floor_mb(int mb);   // PS4 test (tuning vbo_floor_mb)   // PS4 test (tuning tex_storage)   // PS4 diagnostics (tuning rslow_ms)   // PS4 test (tuning pack_check)   // PS4 test (tuning compile_restore)   // PS4 test (tuning small_idx)   // PS4 test (tuning vbo_upload)   // PS4: L3+R3 snapshot of the next frame
+void render_set_vbo_floor_mb(int mb);
+void render_set_shader_prebuild(int n);   // PS4 (tuning shader_prebuild)   // PS4 test (tuning vbo_floor_mb)   // PS4 test (tuning tex_storage)   // PS4 diagnostics (tuning rslow_ms)   // PS4 test (tuning pack_check)   // PS4 test (tuning compile_restore)   // PS4 test (tuning small_idx)   // PS4 test (tuning vbo_upload)   // PS4: L3+R3 snapshot of the next frame
 void render_set_tex_del_delay(uint32_t frames);   // PS4 test (tuning tex_del_delay)   // PS4 diagnostics (tuning hide_efbfmt)   // PS4 diagnostics (tuning trace_efb)
 void render_init(int internal_scale);
 
