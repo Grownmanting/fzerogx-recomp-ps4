@@ -700,7 +700,11 @@ void irq_request() { g_vlimit = 0; }
 // nothing but clock. On the host clock, give the CPU up for a moment instead of spinning.
 static uint64_t g_vskipped;
 static uint64_t g_jumps, g_jump_edges;   // the clock's catch-up jumps; see clock_pace
+void fifo_skim_barrier();
 extern "C" void idle_hint(CPU* c) {
+    // Idle, the guest is waiting for something: if the skim thread has syncs still to meet
+    // (a draw-done), the time jump below must not run past them.
+    fifo_skim_barrier();
     if (g_virtual_clock) {
         uint64_t limit = g_vlimit, cur = g_vcount;
         if (limit != UINT64_MAX && cur < limit) { g_vskipped += limit - cur; g_vcount = limit; }

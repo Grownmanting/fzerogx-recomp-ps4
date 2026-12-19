@@ -165,7 +165,7 @@ static std::mutex g_fe_mutex;
 static std::condition_variable g_fe_work_cv;   // the front end waits for chunks
 static std::condition_variable g_fe_done_cv;   // the guest waits for the front end
 static bool g_fe_sleeping;                     // the front end is waiting on g_fe_work_cv
-static bool g_guest_waiting;                   // the guest is waiting on g_fe_done_cv
+static int g_guest_waiting;                    // threads waiting on g_fe_done_cv (the guest; the skim thread)
 static std::deque<std::vector<uint8_t>> g_fe_queue;
 static std::vector<std::vector<uint8_t>> g_fe_spare;   // emptied chunks, capacity kept
 static size_t g_fe_bytes;            // queued, not yet processed
@@ -273,7 +273,7 @@ static void fe_thread_main() {
             g_fe_busy = false;
             chunk.clear();
             if (g_fe_spare.size() < 256) g_fe_spare.push_back(std::move(chunk));
-            if (g_guest_waiting) g_fe_done_cv.notify_one();
+            if (g_guest_waiting) g_fe_done_cv.notify_all();
         }
     }
 }
@@ -281,15 +281,17 @@ static void fe_thread_main() {
 // Waits, on the guest thread, until `ready` holds. Call with the lock held.
 template <class Pred> static void guest_wait(std::unique_lock<std::mutex>& lk, Pred ready) {
     if (ready()) return;
-    g_guest_waiting = true;
+    g_guest_waiting++;
     PROF_SCOPE(kProfGfxWait);
     g_fe_done_cv.wait(lk, ready);
-    g_guest_waiting = false;
+    g_guest_waiting--;
 }
 
 // Hands what the skim has gathered to the front end, waiting while too much is queued.
 // PS4 diagnostics: where the game thread's "hardware registers" time goes when the game
 // lets the GP run through a frame's FIFO (cp_drain). Logged as [cpd] every 2 s.
+static std::atomic<uint64_t> g_sk_thread_ns{0};   // skim thread time, for [cpd]
+static uint64_t g_sk_wait_ns, g_sk_waits;   // the guest waiting for it
 static uint64_t g_cpd_ns, g_cpd_calls, g_cpd_bytes, g_sub_ns, g_sub_calls, g_sub_bytes, g_cpd_last;
 static size_t g_skim_batch = 4u << 10;   // tuning skim_batch_kb
 void fifo_set_skim_batch_kb(int kb) { if (kb >= 1 && kb <= 1024) g_skim_batch = (size_t)kb << 10; }
@@ -300,9 +302,11 @@ static void cpd_log() {
     if (now - g_cpd_last < 2000000000ull) return;
     const double secs = (now - g_cpd_last) / 1e9;
     char buf[256];
-    snprintf(buf, sizeof(buf), "[cpd] per s: drain %.1f ms (%.0f calls, %.0f KB) | hand-offs %.1f ms (%.0f, avg %.1f KB) | batch %zu KB, drain pieces %zu KB",
+    snprintf(buf, sizeof(buf), "[cpd] per s: drain %.1f ms (%.0f calls, %.0f KB) | hand-offs %.1f ms (%.0f, avg %.1f KB) | skim thread %.1f ms, guest waited %.1f ms (%.0f) | drain pieces %zu KB",
              g_cpd_ns / 1e6 / secs, g_cpd_calls / secs, g_cpd_bytes / 1024.0 / secs, g_sub_ns / 1e6 / secs, g_sub_calls / secs,
-             g_sub_calls ? g_sub_bytes / 1024.0 / g_sub_calls : 0.0, g_skim_batch >> 10, gx::g_skim_handoff_bytes >> 10);
+             g_sub_calls ? g_sub_bytes / 1024.0 / g_sub_calls : 0.0, g_sk_thread_ns.load() / 1e6 / secs, g_sk_wait_ns / 1e6 / secs,
+             g_sk_waits / secs, gx::g_skim_handoff_bytes >> 10);
+    g_sk_thread_ns = 0; g_sk_wait_ns = g_sk_waits = 0;
     if (ps4_boot_trace) ps4_boot_trace(buf);
     g_cpd_ns = g_cpd_calls = g_cpd_bytes = g_sub_ns = g_sub_calls = g_sub_bytes = 0;
     g_cpd_last = now;
@@ -340,7 +344,9 @@ static const bool s_skim_handoff_set = (gx::g_skim_handoff = &fe_submit, true);
 
 // See g_turns. What the game wrote just before may still be in the gather pipe and come
 // after the turn; it is in the same frame, and a frame's batch has one turn, the last.
+void fifo_skim_barrier();
 void gx::set_view_turn(const float q[4]) {
+    fifo_skim_barrier();
     if (!fe_threaded()) {
         view_turn_reached(q);
         return;
@@ -355,6 +361,7 @@ void gx::set_view_turn(const float q[4]) {
 
 // See g_turns and set_draw_tag.
 void gx::set_draw_tag(uint8_t tag) {
+    fifo_skim_barrier();
     if (!fe_threaded()) {
         draw_tag_reached(tag);
         return;
@@ -413,25 +420,25 @@ static bool g_async_drawdone = false;
 #endif
 void gx::set_async_drawdone(bool on) { g_async_drawdone = on; }
 
-static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) {
+// The guest's side of a sync the skim met: `handed` is where in the stream it stands, in
+// g_fe_handed's terms (everything before it already handed to the front end).
+static void skim_sync_guest(gx::SkimSync kind, uint32_t value, uint64_t handed) {
     switch (kind) {
     case gx::SkimSync::Token:
     case gx::SkimSync::TokenInt:
     case gx::SkimSync::Finish:
-        fe_submit();
         if ((kind == gx::SkimSync::Finish && !g_async_drawdone) || token_eager()) fe_wait_idle();
-        else g_token_at = g_fe_handed;
+        else g_token_at = handed;
         if (kind != gx::SkimSync::Finish) {
             g_tok_latest = (uint16_t)value;
-            g_tok_latest_at = g_fe_handed;
+            g_tok_latest_at = handed;
             g_tok_reads_since_issue = 0;
         }
         if (kind == gx::SkimSync::Finish) pe_signal_finish();
         else pe_signal_token((uint16_t)value, kind == gx::SkimSync::TokenInt);
         break;
     case gx::SkimSync::Frame:
-        fe_submit();
-        g_frame_ends.push_back(g_fe_handed);
+        g_frame_ends.push_back(handed);
         while (g_frame_ends.size() > kFeMaxFrames) {
             const uint64_t at = g_frame_ends.front();
             g_frame_ends.pop_front();
@@ -453,6 +460,148 @@ static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) 
     }
 }
 
+// ---- The skim on its own thread (PS4) ----
+// A race frame's FIFO, released at once when the game moves the GP's breakpoint, is some
+// 180 KB that inlines to 3 MB with its display lists, and skimming it was 2.5-3.5 ms of the
+// guest thread a frame. The guest now copies the raw bytes (a memcpy) and goes on; the
+// "gx-skim" thread skims them, hands the result to the front end as before, and records
+// each sync it meets (token, draw-done, frame end) with where it stands in the stream. The
+// guest takes those, in order, at its next interrupt poll -- what the hardware does too:
+// the GP gets to them a little after the release, not during it. Whenever the guest needs
+// to see how far the GPU has got -- a PE register, going idle, a view turn -- it first
+// waits for the skim to finish and takes the syncs (fifo_skim_barrier), so it never sees
+// the stream out of order. Off without the threaded front end, in a replay (whose syncs
+// must land where they were recorded), and with tuning skim_async=0.
+#ifdef __PS4__
+static bool g_skim_async_on = true;
+#else
+static bool g_skim_async_on = false;
+#endif
+void fifo_set_skim_async(int on) { g_skim_async_on = on != 0; }
+bool input_replay_active();
+static bool skim_async() { return g_skim_async_on && fe_threaded() && !input_replay_active(); }
+
+struct SkimEvent { gx::SkimSync kind; uint32_t value; uint64_t handed; };
+static std::mutex g_sk_mutex;
+static std::condition_variable g_sk_work_cv, g_sk_done_cv, g_sk_space_cv;
+static std::deque<std::vector<uint8_t>> g_sk_queue;
+static std::vector<std::vector<uint8_t>> g_sk_spare;
+static std::vector<SkimEvent> g_sk_events;        // met, not yet taken by the guest
+static std::atomic<bool> g_sk_busy{false};        // set by the guest when it queues, cleared when all is skimmed
+static std::atomic<bool> g_sk_events_ready{false};
+static bool g_sk_on_thread;                       // the skim thread is the one skimming
+
+static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) {
+    fe_submit();
+    if (g_sk_on_thread) {
+        std::lock_guard<std::mutex> lk(g_sk_mutex);
+        g_sk_events.push_back({kind, value, g_fe_handed});
+        g_sk_events_ready.store(true, std::memory_order_release);
+        return;
+    }
+    skim_sync_guest(kind, value, g_fe_handed);
+}
+
+// On the guest: the syncs the skim thread has met so far, in order.
+// A sync's guest side can come back here (a frame hook that sets a view turn, say), so the
+// taken syncs wait in one queue and each call carries on from its front: order is kept.
+static std::deque<SkimEvent> g_sk_taken;
+static void skim_take_events() {
+    if (g_sk_events_ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_sk_mutex);
+        g_sk_taken.insert(g_sk_taken.end(), g_sk_events.begin(), g_sk_events.end());
+        g_sk_events.clear();
+        g_sk_events_ready.store(false, std::memory_order_relaxed);
+    }
+    while (!g_sk_taken.empty()) {
+        const SkimEvent e = g_sk_taken.front();
+        g_sk_taken.pop_front();
+        skim_sync_guest(e.kind, e.value, e.handed);
+    }
+}
+
+// On the guest: wait for the skim thread to finish what it has, then take its syncs.
+void fifo_skim_barrier() {
+    if (g_sk_busy.load(std::memory_order_acquire)) {
+        const uint64_t t0 = host_ns();
+        std::unique_lock<std::mutex> lk(g_sk_mutex);
+        PROF_SCOPE(kProfGfxWait);
+        g_sk_done_cv.wait(lk, [] { return !g_sk_busy.load(std::memory_order_relaxed); });
+        g_sk_wait_ns += host_ns() - t0;
+        g_sk_waits++;
+    }
+    skim_take_events();
+}
+// On the guest, from irq_poll: take whatever syncs are ready, without waiting.
+void fifo_skim_poll() { skim_take_events(); }
+
+static void cp_feed_sync(const uint8_t* data, uint32_t len);
+#ifdef __PS4__
+extern "C" int scePthreadSetaffinity(void* thread, uint64_t mask);
+extern "C" int scePthreadSetprio(void* thread, int prio);
+extern "C" void* scePthreadSelf(void);
+#endif
+static void skim_thread_main() {
+    plat_thread_role(ThreadRole::RenderWorker, "gx-skim");
+#ifdef __PS4__
+    // With the transform workers on cores 3-5, but ahead of them: the guest may be waiting.
+    scePthreadSetaffinity(scePthreadSelf(), 0x38);
+    scePthreadSetprio(scePthreadSelf(), 256);
+#endif
+    for (;;) {
+        std::vector<uint8_t> chunk;
+        {
+            std::unique_lock<std::mutex> lk(g_sk_mutex);
+            g_sk_work_cv.wait(lk, [] { return !g_sk_queue.empty(); });
+            chunk = std::move(g_sk_queue.front());
+            g_sk_queue.pop_front();
+            g_sk_space_cv.notify_one();
+        }
+        const uint64_t t0 = host_ns();
+        g_sk_on_thread = true;
+        cp_feed_sync(chunk.data(), (uint32_t)chunk.size());
+        g_sk_on_thread = false;
+        g_sk_thread_ns += host_ns() - t0;
+        bool any;
+        {
+            std::lock_guard<std::mutex> lk(g_sk_mutex);
+            chunk.clear();
+            if (g_sk_spare.size() < 8) g_sk_spare.push_back(std::move(chunk));
+            if (g_sk_queue.empty()) {
+                g_sk_busy.store(false, std::memory_order_release);
+                g_sk_done_cv.notify_all();
+            }
+            any = !g_sk_events.empty();
+        }
+        if (any) irq_request();   // so the guest polls and takes them soon
+    }
+}
+
+static void skim_enqueue(const uint8_t* data, uint32_t len) {
+    static const bool started = [] {
+        std::thread(skim_thread_main).detach();
+        return true;
+    }();
+    (void)started;
+    std::unique_lock<std::mutex> lk(g_sk_mutex);
+    // A bound on how far the guest can get ahead of the skim: a few releases queued.
+    if (g_sk_queue.size() >= 4) {
+        const uint64_t t0 = host_ns();
+        g_sk_space_cv.wait(lk, [] { return g_sk_queue.size() < 4; });
+        g_sk_wait_ns += host_ns() - t0;
+        g_sk_waits++;
+    }
+    std::vector<uint8_t> chunk;
+    if (!g_sk_spare.empty()) {
+        chunk = std::move(g_sk_spare.back());
+        g_sk_spare.pop_back();
+    }
+    chunk.assign(data, data + len);
+    g_sk_queue.push_back(std::move(chunk));
+    g_sk_busy.store(true, std::memory_order_release);
+    g_sk_work_cv.notify_one();
+}
+
 static uint32_t cp_consume(const uint8_t* data, uint32_t len, uint32_t* need) {
     if (!fe_threaded()) return gx::process(data, len, true);
     const uint32_t used = gx::skim(data, len, true, g_skim_out, skim_sync, need);
@@ -469,8 +618,21 @@ static uint32_t cp_consume(const uint8_t* data, uint32_t len, uint32_t* need) {
     return used;
 }
 
-// Feed bytes to the command processor, handling commands split across chunks.
+// Feed bytes to the command processor: a large release goes to the skim thread; anything
+// while it is busy queues behind it, to keep the order; the rest is skimmed here.
 static void cp_feed(const uint8_t* data, uint32_t len) {
+    if (skim_async()) {
+        if (len >= (16u << 10) || g_sk_busy.load(std::memory_order_acquire)) {
+            skim_enqueue(data, len);
+            return;
+        }
+        skim_take_events();   // syncs met before must land before this one's
+    }
+    cp_feed_sync(data, len);
+}
+
+// Feed bytes to the command processor, handling commands split across chunks.
+static void cp_feed_sync(const uint8_t* data, uint32_t len) {
     // GCN_FEED_DUMP=<path>: every byte handed to the command parser, in order.
     static FILE* dump = [] { const char* p = getenv("GCN_FEED_DUMP"); return p ? fopen(p, "wb") : nullptr; }();
     static FILE* index = [] { const char* p = getenv("GCN_FEED_DUMP"); if (!p) return (FILE*)nullptr; std::string s = std::string(p) + ".idx"; return fopen(s.c_str(), "w"); }();
@@ -791,6 +953,7 @@ void cp_write16(uint32_t off, uint16_t v) {
 }
 
 uint16_t pe_read16(uint32_t off) {
+    fifo_skim_barrier();
     switch (off & 0xFF) {
     // The interrupt bits are write-only (acknowledge by writing 1) and read as 0, as in
     // Dolphin. The SDK's token handler acknowledges with a read-modify-write that clears
@@ -814,6 +977,7 @@ uint16_t pe_read16(uint32_t off) {
 }
 
 void pe_write16(uint32_t off, uint16_t v) {
+    fifo_skim_barrier();
     switch (off & 0xFF) {
     case 0x0A:
         if ((v & PE_FINISH_INT) && (g_pe_ctrl & PE_FINISH_INT)) {

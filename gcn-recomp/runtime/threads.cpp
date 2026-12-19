@@ -383,9 +383,11 @@ static void irq_deliver(CPU* c, uint32_t exc) {
     fatal("exception handler %08X for exception %u returned", handler, exc);
 }
 
+void fifo_skim_poll();
 extern "C" void irq_poll(CPU* c) {
     if (g_quit) plat_thread_exit();
     debug_guest_check("interrupt poll");
+    fifo_skim_poll();   // syncs the skim thread has met (gx/fifo.cpp)
 #ifdef __PS4__
     const uint32_t prof_prev = g_prof_state;
     g_prof_state = kProfIrq;

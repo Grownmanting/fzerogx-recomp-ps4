@@ -83,9 +83,10 @@ static uint16_t g_mi_regs[0x80];
 // ---------------------------------------------------------------------------
 static inline bool is_efb(uint32_t a) { return (a & 0xFF000000u) == 0xC8000000u; }
 
+void fifo_skim_barrier();
 extern "C" uint32_t mmio_read32(uint32_t a) {
     PROF_SCOPE(kProfMmio);
-    if (is_efb(a)) return efb_peek(a);
+    if (is_efb(a)) { fifo_skim_barrier(); return efb_peek(a); }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: return ((uint32_t)cp_read16(off) << 16) | cp_read16(off + 2);
@@ -106,7 +107,7 @@ extern "C" uint32_t mmio_read32(uint32_t a) {
 
 extern "C" uint16_t mmio_read16(uint32_t a) {
     PROF_SCOPE(kProfMmio);
-    if (is_efb(a)) return (uint16_t)efb_peek(a);
+    if (is_efb(a)) { fifo_skim_barrier(); return (uint16_t)efb_peek(a); }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: return cp_read16(off);
@@ -132,7 +133,7 @@ extern "C" uint8_t mmio_read8(uint32_t a) {
 
 extern "C" void mmio_write32(uint32_t a, uint32_t v) {
     PROF_SCOPE(kProfMmio);
-    if (is_efb(a)) { efb_poke(a, v); return; }
+    if (is_efb(a)) { fifo_skim_barrier(); efb_poke(a, v); return; }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: cp_write16(off, v >> 16); cp_write16(off + 2, (uint16_t)v); return;
@@ -154,7 +155,7 @@ extern "C" void mmio_write32(uint32_t a, uint32_t v) {
 
 extern "C" void mmio_write16(uint32_t a, uint16_t v) {
     PROF_SCOPE(kProfMmio);
-    if (is_efb(a)) { efb_poke(a, v); return; }
+    if (is_efb(a)) { fifo_skim_barrier(); efb_poke(a, v); return; }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: cp_write16(off, v); return;

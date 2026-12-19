@@ -66,6 +66,7 @@ extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
 
 void fifo_set_skim_batch_kb(int kb);   // gx/fifo.cpp (tuning skim_batch_kb)
 void fifo_set_drain_batch_kb(int kb);  // gx/fifo.cpp (tuning drain_batch_kb)
+void fifo_set_skim_async(int on);      // gx/fifo.cpp (tuning skim_async)
 
 namespace {
 constexpr int kWidth = 1920, kHeight = 1080;
@@ -371,6 +372,14 @@ int main(int, char**) {
                     char pm[64];
                     snprintf(pm, sizeof(pm), "[tuning] shader_prebuild %d", prebuild);
                     if (ps4_boot_trace) ps4_boot_trace(pm);
+                    continue;
+                }
+                int skim_async;
+                if (sscanf(line, " skim_async = %d", &skim_async) == 1) {
+                    fifo_set_skim_async(skim_async);
+                    char sa[64];
+                    snprintf(sa, sizeof(sa), "[tuning] skim_async %d", skim_async);
+                    if (ps4_boot_trace) ps4_boot_trace(sa);
                     continue;
                 }
                 int drain_kb;
