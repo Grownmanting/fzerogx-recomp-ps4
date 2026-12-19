@@ -726,6 +726,8 @@ void clock_update_limit() {
 
 uint32_t gx_frames_submitted();
 extern uint64_t g_aid_frames_delivered;   // hw/dsp.cpp
+extern uint64_t g_aid_blocks, g_aid_unqueued, g_aid_late;   // hw/dsp.cpp
+void audio_ring_stats2(int* underruns, uint64_t* dropped, int* fill_ms, int* min_fill_ms);   // audio.cpp
 
 // GCN_CLOCKLOG=1: once per virtual second, how the guest's time relates to the host's and
 // how much the guest executed per presented frame. The edges/frame figure is what
@@ -755,6 +757,19 @@ static void clock_log() {
              (unsigned long long)(audio - last_audio));
 #ifdef __PS4__
     if (ps4_boot_trace) ps4_boot_trace(cbuf);
+    {
+        static uint64_t lb, lu, ll, ld;
+        static int lun;
+        int un = 0, fill = 0, minf = 0;
+        uint64_t dropped = 0;
+        audio_ring_stats2(&un, &dropped, &fill, &minf);
+        char abuf[200];
+        snprintf(abuf, sizeof(abuf), "[audio] blocks=%llu replayed=%llu late=%llu | underruns=%d dropped=%llu fill=%dms min=%dms",
+                 (unsigned long long)(g_aid_blocks - lb), (unsigned long long)(g_aid_unqueued - lu), (unsigned long long)(g_aid_late - ll),
+                 un - lun, (unsigned long long)(dropped - ld), fill, minf);
+        if (ps4_boot_trace) ps4_boot_trace(abuf);
+        lb = g_aid_blocks; lu = g_aid_unqueued; ll = g_aid_late; ld = dropped; lun = un;
+    }
 #endif
     fprintf(stderr, "%s\n", cbuf);
     // The sound the AI DMA delivered in that second, which should be its sample rate.
@@ -794,7 +809,7 @@ static void clock_jump(uint64_t edges) {
 #ifdef __PS4__
 // How far virtual time may run ahead of the wall clock before the guest sleeps (see
 // clock_pace). tuning.txt pace_slack_ms=0 restores the original pacing.
-static int64_t g_pace_slack_ns = 0;   // 20 ms let the music slow down
+static int64_t g_pace_slack_ns = 20000000;   // 20 ms: no sleeping while the host is behind (needs the audio thread off the guest cores)
 void clock_set_pace_slack_ms(int ms) { g_pace_slack_ns = (int64_t)(ms < 0 ? 0 : ms) * 1000000; }
 #endif
 

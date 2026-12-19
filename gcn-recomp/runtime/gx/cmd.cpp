@@ -238,9 +238,29 @@ static void skim_bp(uint32_t w, std::vector<uint8_t>& out, SkimSyncFn sync) {
     }
 }
 
+void (*g_skim_handoff)() = nullptr;
+size_t g_skim_handoff_bytes = 64u << 10;
+
+static inline bool skim_bp_syncs(uint32_t w) {
+    const uint32_t reg = w >> 24;
+    return reg == 0x45 || reg == 0x47 || reg == 0x48 || reg == 0x52;
+}
+
+// The commands are passed through unchanged, so they are copied a run at a time (one
+// insert per stretch of plain commands, not per command): a race frame is some 3 MB with
+// its display lists inlined, and per-command inserts made skimming it a tenth of the
+// guest thread. A run ends where something else must go into `out` first: a display list
+// (inlined in its place) or a BP write that syncs (the sync may hand `out` over).
 uint32_t skim(const uint8_t* data, uint32_t len, bool partial_ok, std::vector<uint8_t>& out, SkimSyncFn sync, uint32_t* need_out) {
-    uint32_t pos = 0;
+    uint32_t pos = 0, run = 0;
     uint32_t need = 0;
+    auto flush = [&](uint32_t upto) {
+        if (upto > run) out.insert(out.end(), data + run, data + upto);
+        run = upto;
+    };
+    auto handoff = [&] {
+        if (g_skim_handoff && out.size() >= g_skim_handoff_bytes) g_skim_handoff();
+    };
     while (pos < len) {
         const uint8_t* p = data + pos;
         const uint32_t avail = len - pos;
@@ -269,16 +289,25 @@ uint32_t skim(const uint8_t* data, uint32_t len, bool partial_ok, std::vector<ui
             if (avail < 9) goto partial;
             // Inlined: the list's memory may be rewritten before the front end reads it.
             const uint32_t addr = be32(p + 1) & 0x03FFFFFF, size = be32(p + 5);
+            flush(pos);
             skim(phys_ptr(addr), size, false, out, sync);
             pos += 9;
+            run = pos;
+            handoff();
             continue;
         }
-        case 0x61:
+        case 0x61: {
             if (avail < 5) goto partial;
-            out.insert(out.end(), p, p + 5);
-            skim_bp(be32(p + 1), out, sync);
+            const uint32_t w = be32(p + 1);
             pos += 5;
+            if (skim_bp_syncs(w)) {
+                flush(pos);
+                skim_bp(w, out, sync);
+            } else {
+                skim_bp(w, out, sync);
+            }
             continue;
+        }
         default:
             if (cmd & 0x80) {
                 if (avail < 3) goto partial;
@@ -290,14 +319,19 @@ uint32_t skim(const uint8_t* data, uint32_t len, bool partial_ok, std::vector<ui
             need = 1;  // process() logs it and skips a byte; so will the front end
             break;
         }
-        out.insert(out.end(), p, p + need);
         pos += need;
+        if (pos - run >= (16u << 10)) {
+            flush(pos);
+            handoff();
+        }
         continue;
     partial:
         // A display list's truncated last command is dropped, as process() drops it.
+        flush(pos);
         if (need_out) *need_out = need;
         return partial_ok ? pos : len;
     }
+    flush(pos);
     return pos;
 }
 

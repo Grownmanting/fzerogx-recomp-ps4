@@ -288,8 +288,32 @@ template <class Pred> static void guest_wait(std::unique_lock<std::mutex>& lk, P
 }
 
 // Hands what the skim has gathered to the front end, waiting while too much is queued.
+// PS4 diagnostics: where the game thread's "hardware registers" time goes when the game
+// lets the GP run through a frame's FIFO (cp_drain). Logged as [cpd] every 2 s.
+static uint64_t g_cpd_ns, g_cpd_calls, g_cpd_bytes, g_sub_ns, g_sub_calls, g_sub_bytes, g_cpd_last;
+static size_t g_skim_batch = 4u << 10;   // tuning skim_batch_kb
+void fifo_set_skim_batch_kb(int kb) { if (kb >= 1 && kb <= 1024) g_skim_batch = (size_t)kb << 10; }
+void fifo_set_drain_batch_kb(int kb) { if (kb >= 4 && kb <= 8192) gx::g_skim_handoff_bytes = (size_t)kb << 10; }
+static void cpd_log() {
+    const uint64_t now = host_ns();
+    if (!g_cpd_last) { g_cpd_last = now; return; }
+    if (now - g_cpd_last < 2000000000ull) return;
+    const double secs = (now - g_cpd_last) / 1e9;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "[cpd] per s: drain %.1f ms (%.0f calls, %.0f KB) | hand-offs %.1f ms (%.0f, avg %.1f KB) | batch %zu KB, drain pieces %zu KB",
+             g_cpd_ns / 1e6 / secs, g_cpd_calls / secs, g_cpd_bytes / 1024.0 / secs, g_sub_ns / 1e6 / secs, g_sub_calls / secs,
+             g_sub_calls ? g_sub_bytes / 1024.0 / g_sub_calls : 0.0, g_skim_batch >> 10, gx::g_skim_handoff_bytes >> 10);
+    if (ps4_boot_trace) ps4_boot_trace(buf);
+    g_cpd_ns = g_cpd_calls = g_cpd_bytes = g_sub_ns = g_sub_calls = g_sub_bytes = 0;
+    g_cpd_last = now;
+}
+
 static void fe_submit() {
     if (g_skim_out.empty()) return;
+    const uint64_t t0 = host_ns();
+    g_sub_calls++;
+    g_sub_bytes += g_skim_out.size();
+    struct SubTime { uint64_t t0; ~SubTime() { g_sub_ns += host_ns() - t0; } } sub_time{t0};
     static const bool started = [] {
         gx::g_fe_threaded = true;
         std::thread(fe_thread_main).detach();
@@ -311,6 +335,8 @@ static void fe_submit() {
     }
     if (g_fe_sleeping) g_fe_work_cv.notify_one();
 }
+
+static const bool s_skim_handoff_set = (gx::g_skim_handoff = &fe_submit, true);
 
 // See g_turns. What the game wrote just before may still be in the gather pipe and come
 // after the turn; it is in the same frame, and a frame's batch has one turn, the last.
@@ -439,7 +465,7 @@ static uint32_t cp_consume(const uint8_t* data, uint32_t len, uint32_t* need) {
     // (8 KB and 2 KB were within 2 fps of it).
     // (The PS4 build had raised this to 32 KB. At a draw-done the guest waits for whatever
     // the front end has not yet started on, and a larger hand-off leaves more of that.)
-    if (g_skim_out.size() >= (4u << 10)) fe_submit();
+    if (g_skim_out.size() >= g_skim_batch) fe_submit();
     return used;
 }
 
@@ -541,7 +567,22 @@ static void cp_follow_pi() {
 static bool g_cp_settled;
 
 // True when it got as far as checking the watermarks.
+static bool cp_drain_inner();
 static bool cp_drain() {
+    const uint64_t t0 = host_ns();
+    const uint32_t r0 = g_cp_rptr;
+    const bool res = cp_drain_inner();
+    if (g_cp_rptr != r0) {
+        g_cpd_ns += host_ns() - t0;
+        g_cpd_calls++;
+        const uint32_t base = g_cp_base & 0x03FFFFE0, end = cp_end_excl();
+        const uint32_t a = r0 & 0x03FFFFE0, b = g_cp_rptr & 0x03FFFFE0;
+        g_cpd_bytes += b >= a ? b - a : (end - a) + (b - base);
+    }
+    cpd_log();
+    return res;
+}
+static bool cp_drain_inner() {
     g_cp_settled = false;
     if (!(g_cp_cr & CP_CR_READ)) return false;
     uint32_t base = g_cp_base & 0x03FFFFE0, end = cp_end_excl();

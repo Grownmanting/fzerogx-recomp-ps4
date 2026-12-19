@@ -567,8 +567,10 @@ extern volatile uint64_t g_vlimit;
 void irq_poll(CPU* c);
 #if GCN_PS4_CODEGEN && !GCN_PS4_SAFE_CPU
 #define IRQ_CHECK() do {     uint64_t _vc = ++g_vcount;     if (UNLIKELY((_vc & 31u) == 0 && _vc >= g_vlimit)) irq_poll(c); } while (0)
+static inline int irq_due(void) { const uint64_t _vc = g_vcount + 1; g_vcount = _vc; return (_vc & 31u) == 0 && _vc >= g_vlimit; }
 #else
 #define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)
+static inline int irq_due(void) { const uint64_t _vc = g_vcount + 1; g_vcount = _vc; return _vc >= g_vlimit; }
 #endif
 /* The OS idle spin (tables/idle.txt): nothing will change until the next event, so the
    runtime may skip guest time forward to it, and sleep the host meanwhile. */

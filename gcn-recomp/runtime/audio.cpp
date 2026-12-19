@@ -49,6 +49,7 @@ static double g_dma_pos;  // fractional read position for resampling
 static bool g_ring_filling = true;  // silent until the cushion is (back) in hand
 static double g_ring_avg;  // smoothed fill level, which the resampling rate steers by
 static int g_stat_underruns;
+static uint64_t g_stat_cut_frames, g_stat_overflow_frames;   // dropped: ring over its limit / full
 static size_t g_stat_min_fill = SIZE_MAX;   // the lowest level a callback found, since asked
 
 void audio_push_dma(const int16_t* samples_be, uint32_t frames) {
@@ -58,7 +59,7 @@ void audio_push_dma(const int16_t* samples_be, uint32_t frames) {
         // AX writes interleaved R, L (big endian)
         int16_t r = (int16_t)GCN_BSWAP16((uint16_t)samples_be[2 * i]);
         int16_t l = (int16_t)GCN_BSWAP16((uint16_t)samples_be[2 * i + 1]);
-        if (g_ring_count == cap) { g_ring_r = (g_ring_r + 1) % cap; g_ring_count--; }  // drop oldest
+        if (g_ring_count == cap) { g_ring_r = (g_ring_r + 1) % cap; g_ring_count--; g_stat_overflow_frames++; }  // drop oldest
         g_ring[2 * g_ring_w] = l;
         g_ring[2 * g_ring_w + 1] = r;
         g_ring_w = (g_ring_w + 1) % cap;
@@ -122,6 +123,16 @@ void audio_ring_stats(int* underruns, int* min_fill_ms) {
     g_stat_min_fill = SIZE_MAX;
 }
 
+// For the PS4 [audio] line: underruns and dropped frames so far, the fill now (ms).
+void audio_ring_stats2(int* underruns, uint64_t* dropped, int* fill_ms, int* min_fill_ms) {
+    std::lock_guard<std::mutex> lk(g_ring_mutex);
+    *underruns = g_stat_underruns;
+    *dropped = g_stat_cut_frames + g_stat_overflow_frames;
+    *fill_ms = (int)(g_ring_count * 1000 / DMA_RATE);
+    *min_fill_ms = g_stat_min_fill == SIZE_MAX ? -1 : (int)(g_stat_min_fill * 1000 / DMA_RATE);
+    g_stat_min_fill = SIZE_MAX;
+}
+
 // ---- Mix one buffer ----
 //
 // Called from the backend's device callback, so it runs on an audio thread with a
@@ -137,6 +148,7 @@ void audio_render(int16_t* out, int frames) {
         // rather than shaving the excess off a little at every callback.
         if (g_ring_count > ring_limit()) {
             size_t drop = g_ring_count - ring_cushion();
+            g_stat_cut_frames += drop;
             g_ring_r = (g_ring_r + drop) % cap;
             g_ring_count -= drop;
         }

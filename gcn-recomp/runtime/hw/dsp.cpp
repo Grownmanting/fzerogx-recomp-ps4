@@ -200,6 +200,7 @@ static void aid_capture(const int16_t* be, uint32_t frames, bool catching_up, ui
     at += frames;
 }
 
+uint64_t g_aid_blocks, g_aid_unqueued, g_aid_late;   // for the [audio] line in clock_log
 static void aid_block_done() {
     if (!g_aid_queued) {
         const uint64_t dur = (uint64_t)g_aid_blocks_left * 32 / 4 * TB_FREQ / ai_dma_sample_rate();
@@ -215,6 +216,11 @@ static void aid_block_done() {
     if (bytes) audio_push_dma((const int16_t*)phys_ptr(g_aid_cur_addr), bytes / 4);
     if (bytes) aid_capture((const int16_t*)phys_ptr(g_aid_cur_addr), bytes / 4, now_ticks() > g_aid_due, g_aid_cur_addr, g_aid_queued);
     g_aid_frames_delivered += bytes / 4;
+    if (bytes) {
+        g_aid_blocks++;
+        if (!g_aid_queued) g_aid_unqueued++;      // the guest had not queued the next buffer: this one plays again
+        if (now_ticks() > g_aid_due) g_aid_late++; // delivered catching up
+    }
     g_aid_blocks_left = 0;
     if (g_aid_ctrl & 0x8000) aid_start_block();
     else g_aid_running = false;

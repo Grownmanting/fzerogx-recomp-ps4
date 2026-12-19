@@ -193,11 +193,12 @@ def translate_reloc(pc, i, reloc):
 # --- Guest registers in locals (PS4 performance) --------------------------------------
 # The generated code keeps the guest's registers in the CPU struct, and every store to
 # guest memory goes through a pointer the compiler must assume can alias it, so after each
-# store every register the function goes on to use is loaded from memory again. A function
-# that calls nothing (no other guest function, no runtime helper that takes the CPU) and
-# has no loop (so never reaches IRQ_CHECK, where an interrupt may switch threads) cannot
-# have its registers looked at by anyone else while it runs. For those, the registers it
-# uses are copied into locals at the top and the ones it writes copied back at each return.
+# store every register the function goes on to use is loaded from memory again. Instead,
+# the registers a function uses are copied into locals at the top. Anything else that can
+# look at the CPU struct -- a call to another guest function, an interrupt check on a
+# loop's back-edge, a return -- gets the struct brought up to date first and the locals
+# reloaded after (see _sync_points). Functions that pass the CPU anywhere else (runtime
+# helpers, indirect calls, setjmp sites) are left as they are.
 # GCN_LOCAL_REGS=0 in the environment at configure time turns this off.
 _LOCAL_REGS = os.environ.get('GCN_LOCAL_REGS', '1') != '0'
 _re_r = re.compile(r'c->r\[(\d+)\]')
@@ -208,7 +209,20 @@ _re_w_r = re.compile(r'c->r\[(\d+)\]\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
 _re_w_f = re.compile(r'c->f\[(\d+)\](?:\.[du])?\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
 _re_w_p = re.compile(r'c->ps1\[(\d+)\]\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
 _re_bad = re.compile(r'\(c[,)]|IRQ_CHECK|IDLE_CHECK|GCN_SETJMP|&c->|\bc\s*[,)]')
-local_regs_count = [0, 0]
+local_regs_count = [0, 0, 0, 0]
+# Loops: a back-edge reaches IRQ_CHECK, where an interrupt may run the guest's handler or
+# switch threads, and both read and write the registers in the CPU struct. The hot path
+# (count, compare) needs none of that, so only when an interrupt is actually due are the
+# written locals stored back, irq_poll run, and every local loaded again afterwards.
+# GCN_LOCAL_LOOPS=0 at configure time keeps functions with loops out, as before.
+_LOCAL_LOOPS = os.environ.get('GCN_LOCAL_LOOPS', '1') != '0'
+_IRQ_MARK, _IDLE_MARK = '@@IRQ_L@@', '@@IDLE_L@@'
+# Calls: a direct call to another guest function reads and writes the CPU struct, so the
+# written locals are stored back before it and every local loaded again after it. Between
+# calls the registers stay in host registers. GCN_LOCAL_CALLS=0 keeps such functions out.
+_LOCAL_CALLS = os.environ.get('GCN_LOCAL_CALLS', '1') != '0'
+_re_call = re.compile(r'\b(fn_[0-9A-Fa-f]+)\(c\);')
+_re_callmark = re.compile(r'@@CALL_L:(\w+)@@')
 
 def localize(lines):
     """lines: a function's body (instruction lines, labels). Returns the rewritten body,
@@ -221,6 +235,13 @@ def localize(lines):
     body = _re_psq.sub(lambda m: f'PSQ_{m.group(1).upper()}_L(c, {m.group(2)}, {m.group(3)}, '
                                  f'_f{m.group(3)}.d, _p{m.group(3)}, {m.group(4)}, {m.group(5)}, _q{m.group(5)})', text)
     qs = sorted({int(g) for _k, _e, _n, _w, g in psq})
+    loops = calls = False
+    if _LOCAL_LOOPS and ('IRQ_CHECK();' in body or 'IDLE_CHECK();' in body):
+        body = body.replace('IRQ_CHECK();', _IRQ_MARK).replace('IDLE_CHECK();', _IDLE_MARK)
+        loops = True
+    if _LOCAL_CALLS and _re_call.search(body):
+        body = _re_call.sub(lambda m: f'@@CALL_L:{m.group(1)}@@', body)
+        calls = True
     if _re_bad.search(body.replace('PSQ_LOAD_L(c,', '').replace('PSQ_STORE_L(c,', '')):
         return None
     rs = set(map(int, _re_r.findall(text)))
@@ -239,16 +260,137 @@ def localize(lines):
     body = _re_r.sub(lambda m: f'_r{m.group(1)}', body)
     body = _re_f.sub(lambda m: f'_f{m.group(1)}', body)
     body = _re_p.sub(lambda m: f'_p{m.group(1)}', body)
-    wb = ' '.join([f'c->r[{n}] = _r{n};' for n in sorted(wr)] +
-                  [f'c->f[{n}] = _f{n};' for n in sorted(wf)] +
-                  [f'c->ps1[{n}] = _p{n};' for n in sorted(wp)])
-    body = body.replace('RET();', '{ ' + wb + ' RET(); }')
+    written = {('r', n) for n in wr} | {('f', n) for n in wf} | {('p', n) for n in wp}
+    every = {('r', n) for n in rs} | {('f', n) for n in fs} | {('p', n) for n in ps}
+
+    def store(regs):
+        return ' '.join(f'c->{_FIELD[k]}[{n}] = _{k}{n};' for k, n in sorted(regs & written))
+
+    def load(regs):
+        return ' '.join([f'_{k}{n} = c->{_FIELD[k]}[{n}];' for k, n in sorted(regs & every)])
+    qload = ' '.join(f'_q{n} = c->gqr[{n}];' for n in qs)
+    if loops or calls:
+        out = _sync_points(body.split('\n'), every, written, store, load, qload)
+        if out is None:
+            return None
+    else:
+        wb = store(written)
+        out = [l.replace('RET();', '{ ' + wb + ' RET(); }') for l in body.split('\n')]
     pro = ('\t' + ' '.join([f'uint32_t _r{n} = c->r[{n}];' for n in sorted(rs)] +
                            [f'FPR _f{n} = c->f[{n}];' for n in sorted(fs)] +
                            [f'double _p{n} = c->ps1[{n}];' for n in sorted(ps)] +
-                           [f'const uint32_t _q{n} = c->gqr[{n}];' for n in qs]) + ' /* registers in locals */')
+                           [f'uint32_t _q{n} = c->gqr[{n}];' for n in qs]) + ' /* registers in locals */')
     local_regs_count[0] += 1
-    return [pro] + body.split('\n')
+    if loops:
+        local_regs_count[2] += 1
+    if calls:
+        local_regs_count[3] += 1
+    return [pro] + out
+
+
+_FIELD = {'r': 'r', 'f': 'f', 'p': 'ps1'}
+_re_loc = re.compile(r'\b_([rfp])(\d+)\b')
+_re_loc_def = re.compile(r'(?<![\w.])_([rfp])(\d+)(?:\.[du])?\s*(?:[-+*/|&^]|<<|>>)?=(?!=)')
+_re_loc_kill = re.compile(r'(?<![\w.])_([rfp])(\d+)(?:\.[du])?\s*=(?!=)')
+_re_psql = re.compile(r'PSQ_LOAD_L\(c, .+?, (\d+), ')
+_re_label = re.compile(r'^\s*(L_[0-9A-Fa-f]+):')
+_re_goto = re.compile(r'goto (L_[0-9A-Fa-f]+);')
+_re_mark = re.compile(r'@@(?:CALL_L:(\w+)|IRQ_L|IDLE_L)@@|RET\(\);')
+
+
+def _sync_points(lines, every, written, store, load, qload):
+    """The written-back and reloaded registers at each point where the CPU struct must be
+    up to date: a call, an interrupt check, a return. A small flow analysis over the body:
+    'dirty' (forward) is what a local may hold that the struct does not; 'need' (backward)
+    is what may be read again, by the code or by a later write-back, before being
+    overwritten. After a call only the needed registers are reloaded; at a call or return
+    only the dirty ones are stored. Over-approximating either is safe, so the control flow
+    is taken loosely: every line may fall through to the next (unless it is a plain goto or
+    return), and go to any label it names."""
+    n = len(lines)
+    labels = {}
+    for i, l in enumerate(lines):
+        m = _re_label.match(l)
+        if m:
+            labels[m.group(1)] = i
+    succ = []
+    for i, l in enumerate(lines):
+        t = re.sub(r'/\*.*?\*/', '', l).strip()
+        ends = ('if' not in t and 'switch' not in t and
+                (t.endswith('RET();') or re.fullmatch(r'(?:@@I(?:RQ|DLE)_L@@\s*)?goto L_[0-9A-Fa-f]+;', t)))
+        ss = {i + 1} if i + 1 < n and not ends else set()
+        for g in _re_goto.findall(l):
+            if g not in labels:
+                return None
+            ss.add(labels[g])
+        succ.append(ss)
+    uses, defs, kills, marked, uncond_call = [], [], [], [], []
+    for l in lines:
+        u = {(k, int(x)) for k, x in _re_loc.findall(l)} & every
+        d = {(k, int(x)) for k, x in _re_loc_def.findall(l)}
+        for x in _re_psql.findall(l):
+            d |= {('f', int(x)), ('p', int(x))}
+        d &= every
+        mk = bool(_re_mark.search(l))
+        kl = set()
+        if not mk and 'if' not in l and '?' not in l:
+            for k, x in _re_loc_kill.findall(l):
+                if len(re.findall(rf'\b_{k}{x}\b', l)) == 1:
+                    kl.add((k, int(x)))
+        uses.append(u); defs.append(d); kills.append(kl & every); marked.append(mk)
+        uncond_call.append('@@CALL_L:' in l and 'if' not in l and 'switch' not in l)
+    # forward: dirty on entry to each line
+    din = [set() for _ in range(n)]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n):
+            out = set() if uncond_call[i] else (din[i] | defs[i])
+            for j in succ[i]:
+                if not out <= din[j]:
+                    din[j] |= out
+                    changed = True
+    spill = [(din[i] | defs[i]) & written for i in range(n)]
+    # backward: needed on entry to each line (spill sets count as reads)
+    nin = [set() for _ in range(n)]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n - 1, -1, -1):
+            nout = set().union(*(nin[j] for j in succ[i])) if succ[i] else set()
+            v = uses[i] | (spill[i] if marked[i] else set()) | (nout - kills[i])
+            if v != nin[i]:
+                nin[i] = v
+                changed = True
+    full = load(every) + (' ' + qload if qload else '')
+    res = []
+    for i, l in enumerate(lines):
+        if not marked[i]:
+            res.append(l)
+            continue
+        nout = set().union(*(nin[j] for j in succ[i])) if succ[i] else set()
+        after = nout | uses[i] | spill[i]
+        sp = store(spill[i])
+        parts, pos, prev_call = [], 0, False
+        for m in _re_mark.finditer(l):
+            parts.append(l[pos:m.start()])
+            tok = m.group(0)
+            if m.group(1):
+                rl = load(after)
+                parts.append('{ ' + sp + f' {m.group(1)}(c); ' + rl + (' ' + qload if qload else '') + ' }')
+                prev_call = True
+            elif tok == '@@IRQ_L@@':
+                parts.append('if (UNLIKELY(irq_due())) { ' + sp + ' irq_poll(c); ' + full + ' }')
+                prev_call = False
+            elif tok == '@@IDLE_L@@':
+                parts.append('{ ' + sp + ' idle_hint(c); ' + full + ' }')
+                prev_call = False
+            else:  # RET();  straight after a call nothing is dirty
+                parts.append('RET();' if prev_call else '{ ' + sp + ' RET(); }')
+            pos = m.end()
+        parts.append(l[pos:])
+        res.append(''.join(parts))
+    return res
 
 
 def main():
@@ -626,7 +768,7 @@ def main():
         'set(RECOMP_SOURCES\n' + '\n'.join(f'  ${{RECOMP_GEN_DIR}}/{f}' for f in files + ['recomp_table.c']) + '\n)\n')
 
     print(f'functions: {len(funcs)}  jumptable targets: {jt_count}  extra indirect targets: {extra_targets}', file=sys.stderr)
-    print(f'registers in locals: {local_regs_count[0]} of {local_regs_count[1]} functions', file=sys.stderr)
+    print(f'registers in locals: {local_regs_count[0]} of {local_regs_count[1]} functions ({local_regs_count[2]} with loops, {local_regs_count[3]} with calls)', file=sys.stderr)
     for k, v in stats.items():
         print(f'  {k}: {v}', file=sys.stderr)
     if unimpl:

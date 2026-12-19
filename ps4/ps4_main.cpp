@@ -64,6 +64,9 @@ extern "C" int32_t sceKernelDebugOutText(int32_t channel, const char* fmt, ...);
 extern "C" const char* sceKernelGetFsSandboxRandomWord(void);
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
 
+void fifo_set_skim_batch_kb(int kb);   // gx/fifo.cpp (tuning skim_batch_kb)
+void fifo_set_drain_batch_kb(int kb);  // gx/fifo.cpp (tuning drain_batch_kb)
+
 namespace {
 constexpr int kWidth = 1920, kHeight = 1080;
 EGLDisplay g_display = EGL_NO_DISPLAY;
@@ -331,7 +334,7 @@ int main(int, char**) {
     //   fe_frames=1        frames the game may run ahead of the graphics front end (2)
     //   tex_cache=650      decoded textures kept before the oldest are dropped
     //   efb_copies=512     GPU-made textures (EFB copies) kept before the oldest are dropped
-    //   pace_slack_ms=0    how far game time may run ahead of real time before sleeping
+    //   pace_slack_ms=20   how far game time may run ahead of real time before sleeping (0: as upstream)
     //   ticks_per_edge=6   guest time per loop iteration (upstream: 2)
     //   ring_fence=0       do not wait for the GPU before refilling a vertex buffer
     //   sync_lag=0         token reads wait for the GPU again (upstream's default)
@@ -339,7 +342,7 @@ int main(int, char**) {
     //                      being rewritten in place
     {
         int shader_cap = 400, release_compiler = 1, async_drawdone = 1, coalesce = 1;
-        int fe_frames = 2, tex_cache = 650, efb_copies = 512, pace_slack_ms = 0, ticks_per_edge = 6, ring_fence = 1, tex_reuse = 1, sync_lag = 1;
+        int fe_frames = 2, tex_cache = 650, efb_copies = 512, pace_slack_ms = 20, ticks_per_edge = 6, ring_fence = 1, tex_reuse = 1, sync_lag = 1;
         if (FILE* tf = fopen("/data/fzerogx/tuning.txt", "r")) {
             char line[128];
             while (fgets(line, sizeof(line), tf)) {
@@ -368,6 +371,22 @@ int main(int, char**) {
                     char pm[64];
                     snprintf(pm, sizeof(pm), "[tuning] shader_prebuild %d", prebuild);
                     if (ps4_boot_trace) ps4_boot_trace(pm);
+                    continue;
+                }
+                int drain_kb;
+                if (sscanf(line, " drain_batch_kb = %d", &drain_kb) == 1) {
+                    fifo_set_drain_batch_kb(drain_kb);
+                    char dm2[64];
+                    snprintf(dm2, sizeof(dm2), "[tuning] drain_batch_kb %d", drain_kb);
+                    if (ps4_boot_trace) ps4_boot_trace(dm2);
+                    continue;
+                }
+                int skim_kb;
+                if (sscanf(line, " skim_batch_kb = %d", &skim_kb) == 1) {
+                    fifo_set_skim_batch_kb(skim_kb);
+                    char sm[64];
+                    snprintf(sm, sizeof(sm), "[tuning] skim_batch_kb %d", skim_kb);
+                    if (ps4_boot_trace) ps4_boot_trace(sm);
                     continue;
                 }
                 int vbo_floor;

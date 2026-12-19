@@ -119,6 +119,11 @@ void set_copy_writeback(CopyWritebackFilter filter);
 void copy_writebacks_land(uint32_t frames);
 
 enum class SkimSync { Token, TokenInt, Finish, Frame };
+// Set by the FIFO: skim calls it, between commands, whenever `out` has grown past
+// g_skim_handoff_bytes, so a frame's worth of commands reaches the front end in pieces
+// while the rest is still being skimmed, rather than all at once at the end.
+extern void (*g_skim_handoff)();
+extern size_t g_skim_handoff_bytes;
 using SkimSyncFn = void (*)(SkimSync kind, uint32_t value, std::vector<uint8_t>& out);
 // With partial_ok, stops at a command that runs past `len` and returns where it starts;
 // `need`, when given, is then set to that command's whole length (0 while even its header
