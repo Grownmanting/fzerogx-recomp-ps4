@@ -208,6 +208,35 @@ bool init_piglet() {
 
     ps4_log("Piglet: eglMakeCurrent ok");
     pSwapInt(g_display, 0);
+
+    // A second context sharing this one's objects, for building shaders on a thread of
+    // their own (render_set_compile_context; used when tuning async_compile=1). It needs a
+    // surface to be current with: a 1x1 pbuffer, or none if the driver allows that.
+    {
+        static EGLContext s_cctx = pCreateCtx(g_display, cfg, g_context, ctx_a3);
+        static EGLSurface s_cpbuf = EGL_NO_SURFACE;
+        static auto s_make_cur = pMakeCur;
+        static auto s_get_err = pGetErr;
+        auto pCreatePbuf = reinterpret_cast<EGLSurface(*)(EGLDisplay, EGLConfig, const EGLint*)>(dlsym_fn("eglCreatePbufferSurface"));
+        if (s_cctx != EGL_NO_CONTEXT && pCreatePbuf) {
+            const EGLint pa[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+            s_cpbuf = pCreatePbuf(g_display, cfg, pa);
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Piglet: shader-build context %s, pbuffer %s", s_cctx != EGL_NO_CONTEXT ? "made" : "NOT made",
+                 s_cpbuf != EGL_NO_SURFACE ? "made" : "not made");
+        ps4_log(msg);
+        if (s_cctx != EGL_NO_CONTEXT) {
+            gx::render_set_compile_context([]() -> bool {
+                if (s_cpbuf != EGL_NO_SURFACE && s_make_cur(g_display, s_cpbuf, s_cpbuf, s_cctx)) return true;
+                if (s_make_cur(g_display, EGL_NO_SURFACE, EGL_NO_SURFACE, s_cctx)) return true;
+                char m2[96];
+                snprintf(m2, sizeof(m2), "Piglet: shader-build context could not be made current: 0x%x", s_get_err());
+                ps4_log(m2);
+                return false;
+            });
+        }
+    }
     static int32_t s_piglet_handle = piglet;
     static auto s_get_proc = pGetProc;
     gl_load_with([](const char* name) -> void* {
@@ -331,6 +360,34 @@ int main(int, char**) {
                     char hm[80];
                     snprintf(hm, sizeof(hm), "[tuning] tex_hide %08X", hide_addr);
                     if (ps4_boot_trace) ps4_boot_trace(hm);
+                    continue;
+                }
+                int vbo_floor;
+                if (sscanf(line, " vbo_floor_mb = %d", &vbo_floor) == 1) {
+                    gx::render_set_vbo_floor_mb(vbo_floor);
+                    char vm[64];
+                    snprintf(vm, sizeof(vm), "[tuning] vbo_floor_mb %d", vbo_floor);
+                    if (ps4_boot_trace) ps4_boot_trace(vm);
+                    continue;
+                }
+                int async_compile;
+                if (sscanf(line, " async_compile = %d", &async_compile) == 1) {
+                    gx::render_set_async_compile(async_compile != 0);
+                    if (ps4_boot_trace) ps4_boot_trace(async_compile ? "[tuning] async_compile on" : "[tuning] async_compile off");
+                    continue;
+                }
+                int tex_storage;
+                if (sscanf(line, " tex_storage = %d", &tex_storage) == 1) {
+                    gx::render_set_tex_storage(tex_storage != 0);
+                    if (ps4_boot_trace) ps4_boot_trace(tex_storage ? "[tuning] tex_storage on" : "[tuning] tex_storage off");
+                    continue;
+                }
+                int rslow;
+                if (sscanf(line, " rslow_ms = %d", &rslow) == 1) {
+                    gx::render_set_rslow_ms(rslow);
+                    char rm[64];
+                    snprintf(rm, sizeof(rm), "[tuning] rslow_ms %d", rslow);
+                    if (ps4_boot_trace) ps4_boot_trace(rm);
                     continue;
                 }
                 int pack_check;

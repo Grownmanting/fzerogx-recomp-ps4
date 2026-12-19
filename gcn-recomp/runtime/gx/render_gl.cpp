@@ -7,13 +7,20 @@
 #include "render_gl.h"
 #include "shadergen.h"
 #include "gl.h"
+#include "../platform.h"
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <algorithm>
 #include <chrono>
 #include <unordered_map>
 #include <unordered_set>
 
 bool write_png(const char* path, const uint8_t* rgba, int w, int h);
+
+extern bool gl_has_tex_storage;   // gl_load.cpp: the driver has its own glTexStorage2D
 
 namespace gx {
 
@@ -27,6 +34,16 @@ static bool frametime_on() {  // on first use: the app sets its environment afte
     static const bool on = getenv("GCN_FRAMETIME") != nullptr;
     return on;
 }
+// PS4 (tuning rslow_ms=N): a render-thread frame taking longer than N ms is logged to the
+// boot trace as [rslow], with where its time went. Timing a frame costs a few clock reads.
+static double g_rslow_ms = 0.0;
+// On by default on PS4: allocating the mip chain once and writing into it made texture
+// uploads 100 times faster than Sony's driver manages a glTexImage2D per level (about 20 ms
+// per level there; a race start's 538 textures went from 5.9 s to 52 ms).
+static bool g_tex_storage = true;
+void render_set_tex_storage(bool on) { g_tex_storage = on; }
+void render_set_rslow_ms(int ms) { g_rslow_ms = ms > 0 ? ms : 0.0; }
+static inline bool timing_on() { return g_rslow_ms > 0.0 || frametime_on(); }
 static inline double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
@@ -285,6 +302,38 @@ static constexpr int kVertexRing = 6;
 // texture coordinate count, so each set has a vertex array per count over the same two
 // buffers: g_vaos[set][n] reads n coordinates at packed_stride(n). g_vao is the one bound.
 static GLuint g_vaos[kVertexRing][9], g_vbos[kVertexRing], g_ebos[kVertexRing];
+// A ring set's VAOs pointed at its buffers. Also run again after a buffer of the set has
+// been reallocated (buffer_fill): Sony's driver appears to keep pointing a VAO at a buffer's
+// old storage once that is replaced, so its draws read freed memory -- which then holds
+// whatever was put there next (the "shards": track pieces, countdown pictures).
+static void setup_vaos(int r) {
+    for (uint32_t n = 0; n < 9; n++) {
+        glBindVertexArray(g_vaos[r][n]);
+        glBindBuffer(GL_ARRAY_BUFFER, g_vbos[r]);
+        // The element buffer binding is part of the VAO's state, so binding it once here
+        // keeps it bound whenever this VAO is.
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ebos[r]);
+        const GLsizei stride = (GLsizei)packed_stride(n);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(GpuVertex, pos));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)offsetof(GpuVertex, col[0]));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)offsetof(GpuVertex, col[1]));
+        for (uint32_t i = 0; i < n; i++) {
+            glEnableVertexAttribArray(3 + i);
+            glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)(offsetof(GpuVertex, tex) + i * 12));
+        }
+    }
+}
+static bool g_buf_grown = false;   // buffer_fill reallocated a buffer of the current set
+// The first size of each vertex buffer (indices get a quarter of it); tuning vbo_floor_mb.
+// 10 MB, against about 4.5 MB in the busiest race frames: a buffer that has to grow during
+// play is what brought the shards back (growth at the track preview, shards half a second
+// later, even with the GPU finished first and the VAOs pointed at the new storage); with
+// room from the start there is no growth after boot and no shards.
+static size_t g_vbo_floor = 10u << 20;
+void render_set_vbo_floor_mb(int mb) { if (mb > 0) g_vbo_floor = (size_t)mb << 20; }
 static int g_vertex_set = 0;
 // PS4: a fence after each set's last draws, waited on before the set is filled again.
 // Upstream relies on glBufferData to wait for (or orphan) a buffer the GPU still reads;
@@ -395,6 +444,7 @@ static int g_vbo_upload = 0;
 // driver mishandles indices past 65535 (a race frame has 60-80 thousand vertices).
 void render_set_small_idx(bool on) { g_small_idx = on; }
 void render_set_vbo_upload(int mode) { g_vbo_upload = mode; }
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
 static void buffer_fill(GLenum target, const void* data, size_t bytes, std::vector<uint8_t>& stage) {
     if (g_vbo_upload == 3) {
         // 3: each buffer keeps one allocation, made larger only when a batch outgrows it;
@@ -402,8 +452,22 @@ static void buffer_fill(GLenum target, const void* data, size_t bytes, std::vect
         // with this set), so the driver never frees or moves a vertex buffer between frames.
         size_t& cap = stage.empty() ? (stage.resize(sizeof(size_t), 0), *(size_t*)stage.data()) : *(size_t*)stage.data();
         if (bytes > cap) {
-            cap = (bytes + bytes / 2 + 0xFFFF) & ~(size_t)0xFFFF;
+            // Growing reallocates the buffer, which is the very thing Sony's driver gets
+            // wrong while the GPU may still be reading the old one (the "shards"): so the
+            // GPU is let finish first, and the first allocation is big enough (4 MB of
+            // vertices, 1 MB of indices, against 3-5 MB and 0.5 MB in a busy race frame)
+            // that a session grows each buffer once or twice at most.
+            const size_t floor = target == GL_ARRAY_BUFFER ? g_vbo_floor : g_vbo_floor / 4;
+            glFinish();
+            cap = std::max(floor, (bytes + bytes / 2 + 0xFFFF) & ~(size_t)0xFFFF);
             glBufferData(target, (GLsizeiptr)cap, nullptr, GL_DYNAMIC_DRAW);
+            g_buf_grown = true;
+            static int grown = 0;
+            if (++grown <= 40 && ps4_boot_trace) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "[vbo] %s buffer grown to %zu KB", target == GL_ARRAY_BUFFER ? "vertex" : "index", cap >> 10);
+                ps4_boot_trace(msg);
+            }
         }
         if (bytes) glBufferSubData(target, 0, (GLsizeiptr)bytes, data);
         return;
@@ -1137,6 +1201,64 @@ static bool g_parallel_compile;  // the GL can build programs in the background
 
 void render_set_async_shaders(bool on) { g_async_wanted = on; }
 
+#ifdef __PS4__
+// Background shader builds on the PS4 (tuning async_compile=1). Sony's compiler takes about
+// 200 ms a program, and a build in the render thread holds the whole game for that long.
+// Instead a second GL context, sharing this one's objects (ps4_main.cpp makes it), compiles
+// and links on a thread of its own; until a program is ready the draws that need it are
+// left out, as with parallel compilation on other drivers (a few frames without that
+// object, rather than a freeze).
+static bool (*g_cthread_make_current)() = nullptr;
+static bool g_cthread_wanted = false;
+static int g_cthread_state = 0;   // 0 not started, 1 running, -1 could not start
+struct CJob { ShaderKey k; std::string src; GLuint prog = 0, fs = 0; };
+static std::mutex g_cthread_mutex;
+static std::condition_variable g_cthread_cv;
+static std::deque<CJob> g_cthread_todo;
+static std::unordered_map<ShaderKey, CJob, ShaderKeyHash> g_cthread_done;
+static std::unordered_set<ShaderKey, ShaderKeyHash> g_cthread_queued;
+void render_set_compile_context(bool (*make_current)()) { g_cthread_make_current = make_current; }
+void render_set_async_compile(bool on) { g_cthread_wanted = on; }
+static GLuint start_program(const std::string& src, GLuint* fs_out);
+static void cthread_main() {
+    for (;;) {
+        CJob j;
+        {
+            std::unique_lock<std::mutex> lk(g_cthread_mutex);
+            g_cthread_cv.wait(lk, [] { return !g_cthread_todo.empty(); });
+            j = std::move(g_cthread_todo.front());
+            g_cthread_todo.pop_front();
+        }
+        j.prog = start_program(j.src, &j.fs);
+        GLint ok = 0;
+        glGetProgramiv(j.prog, GL_LINK_STATUS, &ok);   // waits for the link
+        if (g_shacc_release && glad_glReleaseShaderCompiler) glReleaseShaderCompiler();
+        glFinish();   // everything this context did is done before the render thread uses it
+        std::lock_guard<std::mutex> lk(g_cthread_mutex);
+        g_cthread_done.emplace(j.k, std::move(j));
+    }
+}
+static bool cthread_ready() {
+    if (!g_cthread_wanted || !g_cthread_make_current) return false;
+    if (g_cthread_state == 0) {
+        // A big stack: the compiler runs on it.
+        static std::atomic<int> started{0};
+        plat_thread_start([](void*) -> void* {
+            const bool ok = g_cthread_make_current();
+            started.store(ok ? 1 : -1);
+            if (ok) cthread_main();
+            return nullptr;
+        }, nullptr, 8u << 20);
+        for (int i = 0; i < 2000 && !started.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        g_cthread_state = started.load() == 1 ? 1 : -1;
+        if (ps4_boot_trace)
+            ps4_boot_trace(g_cthread_state == 1 ? "[shaders] building programs in the background (second GL context)"
+                                                : "[shaders] background builds unavailable: the second GL context could not be made current");
+    }
+    return g_cthread_state == 1;
+}
+#endif
+
 // The program for a key, built now if it has not been. With background builds, a program
 // not yet built is started and nullptr returned, as it is on each call until it is done.
 static const Program* get_program(const ShaderKey& k) {
@@ -1180,6 +1302,37 @@ static const Program* get_program(const ShaderKey& k) {
         }
         return best;
     };
+    if (cthread_ready()) {
+        std::unique_lock<std::mutex> lk(g_cthread_mutex);
+        auto dit = g_cthread_done.find(k);
+        if (dit != g_cthread_done.end()) {
+            CJob j = std::move(dit->second);
+            g_cthread_done.erase(dit);
+            g_cthread_queued.erase(k);
+            lk.unlock();
+            if (!finish_program(j.prog, j.fs, j.src)) {
+                glDeleteProgram(j.prog);
+                if (g_programs.empty()) return nullptr;
+                return &g_programs.emplace(k, *pick_best_fallback(k)).first->second;
+            }
+            const Program& pr = register_program(k, j.prog);
+            shacc_compiled();
+            shader_cache_append(k, program_src_hash(j.src.c_str()), j.prog);
+            return &pr;
+        }
+        if (!g_cthread_queued.count(k)) {
+            if (g_shacc_compiles >= g_shacc_cap && !g_programs.empty()) {
+                lk.unlock();
+                return &g_programs.emplace(k, *pick_best_fallback(k)).first->second;
+            }
+            g_shacc_compiles++;
+            g_cthread_queued.insert(k);
+            g_cthread_todo.push_back(CJob{k, gen_pixel_shader(k)});
+            g_cthread_cv.notify_one();
+            g_stall.compiled++;   // counted when started: the frame it was asked for
+        }
+        return nullptr;
+    }
     if (g_shacc_compiles >= g_shacc_cap && !g_programs.empty()) {
         return &g_programs.emplace(k, *pick_best_fallback(k)).first->second;
     }
@@ -1352,6 +1505,7 @@ void render_init(int internal_scale) {
 #ifndef GL_MAX_ELEMENT_INDEX
 #define GL_MAX_ELEMENT_INDEX 0x8D6B
 #endif
+            if (ps4_boot_trace) ps4_boot_trace(gl_has_tex_storage ? "[tex] glTexStorage2D: the driver's own" : "[tex] glTexStorage2D: missing (fallback)");
             GLint64 max_index = 0;
             glGetInteger64v(GL_MAX_ELEMENT_INDEX, &max_index);
             snprintf(msg, sizeof(msg), "[vbo] base vertex %s, upload mode %d, small_idx %d, GL_MAX_ELEMENT_INDEX %lld",
@@ -1428,25 +1582,7 @@ void render_init(int internal_scale) {
     glGenVertexArrays(kVertexRing * 9, &g_vaos[0][0]);
     glGenBuffers(kVertexRing, g_vbos);
     glGenBuffers(kVertexRing, g_ebos);
-    for (int r = 0; r < kVertexRing; r++)
-        for (uint32_t n = 0; n < 9; n++) {
-            glBindVertexArray(g_vaos[r][n]);
-            glBindBuffer(GL_ARRAY_BUFFER, g_vbos[r]);
-            // The element buffer binding is part of the VAO's state, so binding it once here
-            // keeps it bound whenever this VAO is.
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ebos[r]);
-            const GLsizei stride = (GLsizei)packed_stride(n);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)offsetof(GpuVertex, pos));
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)offsetof(GpuVertex, col[0]));
-            glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)offsetof(GpuVertex, col[1]));
-            for (uint32_t i = 0; i < n; i++) {
-                glEnableVertexAttribArray(3 + i);
-                glVertexAttribPointer(3 + i, 3, GL_FLOAT, GL_FALSE, stride, (void*)(offsetof(GpuVertex, tex) + i * 12));
-            }
-        }
+    for (int r = 0; r < kVertexRing; r++) setup_vaos(r);
     // A coordinate past a draw's count reads the attribute's constant value instead, which
     // is what the transform writes into a GpuVertex's unused ones.
     for (int i = 0; i < 8; i++) glVertexAttrib4f(3 + i, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -1685,7 +1821,23 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
     g.w = t.width; g.h = t.height;
     g.hash = t.hash;
     uint32_t w = t.width, h = t.height;
+#ifdef __PS4__
+    // tex_storage=1 (tuning): the whole mip chain allocated at once, immutable, then each
+    // level written into it -- as on other GLES drivers below -- instead of glTexImage2D a
+    // level at a time. [texup] logs uploads slower than 20 ms either way.
+    const auto t_up = std::chrono::steady_clock::now();
+    const bool use_storage = g_tex_storage && gl_has_tex_storage && !reuse_tex;
+#else
+    const bool use_storage = false;
+#endif
 #if defined(GCN_GL_ES) && !defined(__PS4__)
+    if (true) {
+#elif defined(GCN_GL_ES)
+    if (use_storage) {
+#else
+    if ((void)use_storage, false) {
+#endif
+#ifdef GCN_GL_ES
     // Storage for the whole chain at once, rather than a level at a time into a mutable
     // texture: on an Adreno 740 that also took the first draw from the new textures from
     // about 100 ms to 2 (a room's worth of them at a door).
@@ -1700,7 +1852,8 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
         w = w > 1 ? w / 2 : 1;
         h = h > 1 ? h / 2 : 1;
     }
-#else
+#endif
+    } else {
     for (size_t l = 0; l < t.levels.size(); l++) {
         if (reuse_tex) {
             glTexSubImage2D(GL_TEXTURE_2D, (GLint)l, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, t.levels[l].data());
@@ -1710,9 +1863,21 @@ static void upload_texture(const TexData& t, bool from_pbo = false, size_t pbo_o
         w = w > 1 ? w / 2 : 1;
         h = h > 1 ? h / 2 : 1;
     }
-
-#endif
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)t.levels.size() - 1);
+#ifdef __PS4__
+    {
+        const double ms = ms_since(t_up);
+        static int logged = 0;
+        if (ms > 20.0 && logged < 100) {
+            logged++;
+            char msg[160];
+            snprintf(msg, sizeof(msg), "[texup] %ux%u, %zu levels, %s: %.1f ms", t.width, t.height, t.levels.size(),
+                     use_storage ? "storage" : reuse_tex ? "rewritten in place" : "glTexImage2D per level", ms);
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+        }
+    }
+#endif
     g.levels = (uint32_t)t.levels.size();
     g.last_used = g_render_frame;
 #ifdef __PS4__
@@ -4679,7 +4844,10 @@ static void upload_textures(const Batch& b) {
 // already up, and it is the same frame to the texture cache.
 static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>* leave_out, bool again) {
     const auto t_start = std::chrono::steady_clock::now();
-    double ms_tex = 0.0, ms_vbo = 0.0, ms_copy = 0.0;
+    double ms_tex = 0.0, ms_vbo = 0.0, ms_copy = 0.0, ms_evict_saved = 0.0;
+    uint32_t n_copies = 0;
+    const int compiled_at_start = g_stall.compiled, new_states_at_start = g_stall.new_states;
+    const double compile_ms_at_start = g_stall.compile_ms, new_state_ms_at_start = g_stall.new_state_ms;
     if (!again) {
         g_render_frame++;
 #ifdef __PS4__
@@ -4695,9 +4863,10 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
 #endif
         const size_t n_dead = g_dead_pending.size();
         evict_textures(b);
-        const double ms_evict = frametime_on() ? ms_since(t_start) : 0.0;
+        const double ms_evict = timing_on() ? ms_since(t_start) : 0.0;
         upload_textures(b);
-        ms_tex = frametime_on() ? ms_since(t_start) : 0.0;
+        ms_tex = timing_on() ? ms_since(t_start) : 0.0;
+        ms_evict_saved = ms_evict;
         if (frametime_on() && ms_tex > 5.0) {
             size_t bytes = 0;
             for (auto& t : b.new_textures)
@@ -4750,7 +4919,14 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
 #endif
         buffer_fill(GL_ARRAY_BUFFER, b.packed.data(), b.packed.size(), g_stage_vtx[g_vertex_set]);
         upload_indices(b, g_vertex_set);
-        ms_vbo = frametime_on() ? ms_since(t_start) - ms_tex : 0.0;
+        if (g_buf_grown) {
+            // Point the set's VAOs at the new storage, then put back what was bound.
+            g_buf_grown = false;
+            setup_vaos(g_vertex_set);
+            glBindVertexArray(g_vao);
+            glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
+        }
+        ms_vbo = timing_on() ? ms_since(t_start) - ms_tex : 0.0;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
@@ -5127,12 +5303,13 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
         case CmdType::EfbCopy: {
             // Timed on its own: a copy mid-frame ends the EFB's render pass on a tiled GPU
             // and the driver's share of that lands here, on the CPU.
-            const auto t_copy = frametime_on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto t_copy = timing_on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            n_copies++;
             if (log_copies)
                 fprintf(stderr, "[copy] after draw %d: %ux%u from %u,%u to %08X tex %u fmt %X%s\n", draw_index - 1, c.copy.dst_w, c.copy.dst_h,
                         c.copy.src_x, c.copy.src_y, c.copy.dest, c.copy.tex_id, c.copy.format, c.copy.to_xfb ? " (display)" : "");
             do_efb_copy(c.copy);
-            if (frametime_on()) ms_copy += ms_since(t_copy);
+            if (timing_on()) ms_copy += ms_since(t_copy);
             glViewport(0, 0, EFB_W * g_scale, EFB_H * g_scale);
             cur_state = UINT32_MAX;
             gl_state_invalidate();
@@ -5151,6 +5328,30 @@ static bool execute_batch(Batch& b, bool do_present, const std::vector<uint8_t>*
     if (frametime_on())
         fprintf(stderr, "[rt] f%u render %6.2fms (tex %5.2f vbo %5.2f copies %5.2f)  applies %4u  programs %zu\n",
                 g_render_frame, ms_since(t_start), ms_tex, ms_vbo, ms_copy, n_apply, g_programs.size());
+#ifdef __PS4__
+    if (g_rslow_ms > 0.0) {
+        const double total = ms_since(t_start);
+        static int logged = 0;
+        if (total > g_rslow_ms && logged < 300) {
+            logged++;
+            size_t kb = 0;
+            for (auto& t : b.new_textures)
+                for (auto& l : t->levels) kb += l.size() * 4;
+            kb /= 1024;
+            const double comp = g_stall.compile_ms - compile_ms_at_start;
+            const double news = g_stall.new_state_ms - new_state_ms_at_start;
+            const double rest = total - ms_tex - ms_vbo - ms_copy - comp;
+            char msg[320];
+            snprintf(msg, sizeof(msg),
+                     "[rslow] f%u %.1f ms: textures %.1f (freed %.1f; %zu new, %zu KB), vertices %.1f, copies %.1f (%u), "
+                     "shader builds %.1f (%d), first draws of new states %.1f (%d), other drawing %.1f (%u draws applied)",
+                     g_render_frame, total, ms_tex, ms_evict_saved, again ? (size_t)0 : b.new_textures.size(), again ? (size_t)0 : kb,
+                     ms_vbo, ms_copy, n_copies, comp, g_stall.compiled - compiled_at_start, news,
+                     g_stall.new_states - new_states_at_start, rest - news, n_apply);
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+        }
+    }
+#endif
     apply_stats_flush("flat", g_render_frame);
     return presented;
 }

@@ -66,6 +66,7 @@ static void GLAD_API_PTR noop_glBindSampler(GLuint unit, GLuint s) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, ss.mag_filter);
 }
 
+bool gl_has_tex_storage;   // the driver's own glTexStorage2D, not the fallback below
 static void GLAD_API_PTR fallback_glTexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
     if (!glTexImage2D) return;
     GLenum fmt = (internalformat == GL_DEPTH_COMPONENT32F || internalformat == GL_DEPTH_COMPONENT24 || internalformat == GL_DEPTH_COMPONENT16) ? GL_DEPTH_COMPONENT : GL_RGBA;
@@ -181,6 +182,7 @@ int gl_load_with(GLLoadProc proc) {
     if (!glad_glDeleteSamplers) glad_glDeleteSamplers = noop_glDeleteSamplers;
     if (!glad_glSamplerParameteri) glad_glSamplerParameteri = noop_glSamplerParameteri;
     if (!glad_glSamplerParameterf) glad_glSamplerParameterf = noop_glSamplerParameterf;
+    gl_has_tex_storage = glad_glTexStorage2D != nullptr;
     if (!glad_glTexStorage2D) glad_glTexStorage2D = fallback_glTexStorage2D;
     // Below ES 3.2 the base-vertex draw is an extension, under its own suffixed name with
     // the same signature: ANGLE on Metal (GL ES 3.0) has both of these.
