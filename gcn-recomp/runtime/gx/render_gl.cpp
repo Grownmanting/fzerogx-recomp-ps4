@@ -719,6 +719,7 @@ static PglGetShaderBinarySCE g_sce_get = nullptr;
 static void (*g_heap_log)(const char*) = nullptr;
 void render_set_heap_log(void (*fn)(const char*)) { g_heap_log = fn; }
 static int g_sce_mode = 0;   // 0 untested, 1 the shader object, 2 the program, -1 unusable
+static bool g_sce_loads = false;   // a stored binary has loaded this session (releasing is safe)
 struct SceBin { uint32_t fmt = 0; std::vector<uint8_t> data; };
 static std::unordered_map<ShaderKey, SceBin, ShaderKeyHash> g_sce_bins;     // this session's, by key
 static std::unordered_map<ShaderKey, SceBin, ShaderKeyHash> g_sce_stored;   // read from shaders.bin
@@ -1386,6 +1387,7 @@ static void ps4_prebuild() {
         }
         if (sit != g_sce_stored.end()) {
             if (GLuint prog = sce_program_from(sit->second)) {
+                g_sce_loads = true;
                 register_program(k, prog);
                 g_sce_bins[k] = std::move(sit->second);
                 from_bin++;
@@ -2488,7 +2490,8 @@ struct AppliedState {
 static AppliedState g_applied;
 #ifdef __PS4__
 static void sce_evict_for_room() {
-    if (g_sce_mode <= 0 || !g_live_cap || (int)g_programs.size() < g_live_cap) return;
+    // Works once binaries are known to load: tested on a compile, or loaded at startup.
+    if ((g_sce_mode <= 0 && !g_sce_loads) || !g_live_cap || (int)g_programs.size() < g_live_cap) return;
     std::vector<std::pair<uint32_t, ShaderKey>> old;
     for (const auto& kv : g_programs)
         if (kv.second.last_used + 2 < g_render_frame && g_sce_bins.count(kv.first)) old.push_back({kv.second.last_used, kv.first});

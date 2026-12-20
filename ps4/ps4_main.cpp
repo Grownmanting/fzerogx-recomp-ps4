@@ -504,8 +504,10 @@ int main(int, char**) {
     //   release_compiler=0 do not call glReleaseShaderCompiler after each compile
     //   coalesce=0         do not merge runs of same-state draws into one GL draw
     //   fe_frames=1        frames the game may run ahead of the graphics front end (2)
-    //   tex_cache=650      decoded textures kept before the oldest are dropped
-    //   efb_copies=512     GPU-made textures (EFB copies) kept before the oldest are dropped
+    //   tex_cache=350      decoded textures kept before the oldest are dropped
+    //   efb_copies=192     GPU-made textures (EFB copies) kept before the oldest are dropped
+    //                      (650/512 filled flexible memory to 2 MB in an hour at internal scale 3;
+    //                      menus then lost their car models)
     //   pace_slack_ms=20   how far game time may run ahead of real time before sleeping (0: as upstream)
     //   ticks_per_edge=6   guest time per loop iteration (upstream: 2)
     //   ring_fence=0       do not wait for the GPU before refilling a vertex buffer
@@ -514,7 +516,7 @@ int main(int, char**) {
     //                      being rewritten in place
     {
         int shader_cap = 400, release_compiler = 1, async_drawdone = 1, coalesce = 1;
-        int fe_frames = 2, tex_cache = 650, efb_copies = 512, pace_slack_ms = 20, ticks_per_edge = 6, ring_fence = 1, tex_reuse = 1, sync_lag = 1;
+        int fe_frames = 2, tex_cache = 350, efb_copies = 192, pace_slack_ms = 20, ticks_per_edge = 6, ring_fence = 1, tex_reuse = 1, sync_lag = 1;
         if (FILE* tf = fopen("/data/fzerogx/tuning.txt", "r")) {
             char line[128];
             while (fgets(line, sizeof(line), tf)) {
