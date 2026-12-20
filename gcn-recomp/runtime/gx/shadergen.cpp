@@ -179,6 +179,21 @@ static const char* kCompare[8] = {"false", "(%s < %s)", "(%s == %s)", "(%s <= %s
 // needs an extension, and its directive has to come straight after #version, ahead of the
 // precision statements GCN_GLSL_VERSION carries. Without it the morph runs uncropped rather
 // than not at all.
+// The pixel shaders' float precision (tuning shader_precision=medium|high on the PS4):
+// high, as on the desktop, unless asked; medium is what the PS4 port first shipped with.
+static bool g_pixel_mediump = false;
+void shadergen_set_pixel_mediump(bool on) { g_pixel_mediump = on; }
+static std::string pixel_glsl_header() {
+    std::string s = GCN_GLSL_VERSION;
+#ifdef GCN_GL_ES
+    if (g_pixel_mediump) {
+        const size_t at = s.find("precision highp float;");
+        if (at != std::string::npos) s.replace(at, 22, "precision mediump float;");
+    }
+#endif
+    return s;
+}
+
 std::string glsl_header_with_clip() {
     std::string s = GCN_GLSL_VERSION;
 #ifdef GCN_GL_ES
@@ -434,7 +449,7 @@ std::string gen_pixel_shader(const ShaderKey& k) {
     uint32_t nstages = ((k.genmode >> 10) & 15) + 1;
     uint32_t nind = (k.genmode >> 16) & 7;
 
-    s += GCN_GLSL_VERSION;
+    s += pixel_glsl_header();
     s += "in vec4 v_col0;\nin vec4 v_col1;\nin vec3 v_tex[8];\n";
     s += "in vec2 v_fogz;\n";
     if (k.fg_depth) s += "in vec2 v_gdepth;\nuniform int u_vr;\nuniform vec4 u_vp_b;\n";

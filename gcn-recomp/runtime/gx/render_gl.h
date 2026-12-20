@@ -31,6 +31,14 @@ void render_set_tex_storage(bool on);
 // PS4: background shader builds. make_current binds a second GL context, sharing the main one's
 // objects, to the calling thread; async_compile turns them on (tuning async_compile).
 void render_set_compile_context(bool (*make_current)());
+// PS4: swaps the shader compiler for a fresh copy every `every` compiles (fn returns false if it could not).
+void render_set_compiler_reset(bool (*fn)(), int every);
+// PS4: Piglet's glPigletGetShaderBinarySCE (from eglGetProcAddress), to keep compiled shaders.
+void render_set_piglet_shader_binary(void* fn);
+// PS4: logs the system C library's heap to the boot trace (ps4_main.cpp).
+void render_set_heap_log(void (*fn)(const char*));
+// PS4: live shader programs kept at most (tuning shader_live; 0 = no limit).
+void render_set_shader_live(int n);
 void render_set_async_compile(bool on);
 void render_set_vbo_floor_mb(int mb);
 void render_set_shader_prebuild(int n);   // PS4 (tuning shader_prebuild)   // PS4 test (tuning vbo_floor_mb)   // PS4 test (tuning tex_storage)   // PS4 diagnostics (tuning rslow_ms)   // PS4 test (tuning pack_check)   // PS4 test (tuning compile_restore)   // PS4 test (tuning small_idx)   // PS4 test (tuning vbo_upload)   // PS4: L3+R3 snapshot of the next frame

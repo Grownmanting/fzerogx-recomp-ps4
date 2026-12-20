@@ -67,6 +67,17 @@ extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
 void fifo_set_skim_batch_kb(int kb);   // gx/fifo.cpp (tuning skim_batch_kb)
 void fifo_set_drain_batch_kb(int kb);  // gx/fifo.cpp (tuning drain_batch_kb)
 void fifo_set_skim_async(int on);      // gx/fifo.cpp (tuning skim_async)
+// The render resolution, as a multiple of the GameCube's 640x528 (tuning internal_scale):
+// 2 is 1280x1056; 3 (1920x1584, the default) is the first above the 1080p output.
+static int g_internal_scale = 3;
+// Compiles between swaps of the shader compiler for a fresh copy (tuning compiler_reset; 0 off).
+static int g_compiler_reset_every = 0;   // swapping freed nothing (the memory is the C library's heap)
+// Piglet's own memory, in MB (tuning piglet_system_mb / piglet_video_mb, read before the
+// driver starts). Sony's shader compiler works in the system pool: at 64 MB it ran out
+// ("BUILD FAILED ... OUT OF MEMORY!") once ~208 programs were built, and sometimes crashed
+// instead of failing (a null read at 0x10 in the driver) while a track loaded.
+static int g_pgl_system_mb = 128, g_pgl_video_mb = 128;
+namespace gx { void shadergen_set_pixel_mediump(bool on); }   // gx/shadergen.cpp (tuning shader_precision)
 
 namespace {
 constexpr int kWidth = 1920, kHeight = 1080;
@@ -93,6 +104,33 @@ int64_t goldhen_cmd(uint64_t cmd, void* data) {
     return res;
 }
 
+// Every loaded module's code range, in the boot trace: a crash's "rip ... (not eboot
+// code)" then says which Sony module it was in.
+void log_module_map() {
+    OrbisKernelModule handles[256];
+    size_t count = 0;
+    if (sceKernelGetModuleList(handles, 256, &count) != 0) return;
+    for (size_t i = 0; i < count; i++) {
+        OrbisKernelModuleInfo info{};
+        info.size = sizeof(info);
+        if (sceKernelGetModuleInfo(handles[i], &info) != 0) continue;
+        const uintptr_t a = (uintptr_t)info.segmentInfo[0].address;
+        char msg[160];
+        snprintf(msg, sizeof(msg), "[modules] %#llx-%#llx %s", (unsigned long long)a,
+                 (unsigned long long)(a + info.segmentInfo[0].size), info.name);
+        if (ps4_boot_trace) ps4_boot_trace(msg);
+    }
+}
+
+// Sony's shader compiler (libSceShaccVSH) leaks a private pool with every compile and
+// fails -- "OUT OF MEMORY!", or a crash inside it -- after ~210 in one session. Piglet
+// reaches it through the module handle patch_piglet writes at +0xB2E24, so it can be
+// swapped for a freshly loaded copy with an empty pool (tuning compiler_reset).
+uint8_t* g_piglet_base = nullptr;
+int32_t g_shacc_handle = -1;
+std::string g_shacc_path;
+bool g_shacc_goldhen = false;
+
 bool patch_piglet(int32_t shacc_mod) {
     OrbisKernelModule handles[256];
     size_t count = 0;
@@ -112,9 +150,114 @@ bool patch_piglet(int32_t shacc_mod) {
         base[0xB2DEE] = 1;
         base[0xB2E21] = 1;
         std::memcpy(base + 0xB2E24, &shacc_mod, sizeof(shacc_mod));
+        g_piglet_base = base;
+        g_shacc_handle = shacc_mod;
         return true;
     }
     return false;
+}
+
+// Swaps the shader compiler for a fresh copy. Called on the render thread between
+// compiles, with the GPU idle. Returns false if it could not, and the old one stays.
+// The system C library's heap -- where Piglet and its compiler keep their objects --
+// as libSceLibcInternal reports it (malloc_stats_fast), into the boot trace.
+struct LibcManagedSize { uint16_t size, version; uint32_t reserved; size_t max_system, cur_system, max_inuse, cur_inuse; };
+void log_libc_heap(const char* when) {
+    static int (*stats)(LibcManagedSize*) = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        OrbisKernelModule handles[256];
+        size_t count = 0;
+        if (sceKernelGetModuleList(handles, 256, &count) == 0) {
+            for (size_t i = 0; i < count && !stats; i++) {
+                OrbisKernelModuleInfo info{};
+                info.size = sizeof(info);
+                if (sceKernelGetModuleInfo(handles[i], &info) != 0 || std::strcmp(info.name, "libSceLibcInternal.sprx") != 0) continue;
+                void* f = nullptr;
+                if (sceKernelDlsym(handles[i], "malloc_stats_fast", &f) == 0) stats = (int (*)(LibcManagedSize*))f;
+            }
+        }
+        if (!stats) ps4_log("[heap] malloc_stats_fast not found");
+    }
+    // Also free flexible memory (the ~255 MiB pool Piglet, our heap and the guest RAM share)
+    // and free system-internal memory, from libkernel.
+    static int32_t (*flex_free)(size_t*) = nullptr;
+    static int32_t (*internal_free)(size_t*) = nullptr;
+    static bool looked_k = false;
+    if (!looked_k) {
+        looked_k = true;
+        OrbisKernelModule handles[256];
+        size_t count = 0;
+        if (sceKernelGetModuleList(handles, 256, &count) == 0) {
+            for (size_t i = 0; i < count; i++) {
+                OrbisKernelModuleInfo info{};
+                info.size = sizeof(info);
+                if (sceKernelGetModuleInfo(handles[i], &info) != 0 || std::strncmp(info.name, "libkernel", 9) != 0) continue;
+                void* f = nullptr;
+                if (!flex_free && sceKernelDlsym(handles[i], "sceKernelAvailableFlexibleMemorySize", &f) == 0) flex_free = (int32_t (*)(size_t*))f;
+                f = nullptr;
+                if (!internal_free && sceKernelDlsym(handles[i], "sceKernelInternalMemoryGetAvailableSize", &f) == 0) internal_free = (int32_t (*)(size_t*))f;
+            }
+        }
+    }
+    char extra[96] = "";
+    {
+        size_t ff = 0, inf = 0;
+        const bool have_f = flex_free && flex_free(&ff) == 0;
+        const bool have_i = internal_free && internal_free(&inf) == 0;
+        snprintf(extra, sizeof(extra), " | flexible free %s%.1f MB, internal free %s%.1f MB", have_f ? "" : "?", ff / 1048576.0,
+                 have_i ? "" : "?", inf / 1048576.0);
+    }
+    if (!stats) {
+        char msg2[160];
+        snprintf(msg2, sizeof(msg2), "[heap] %s:%s", when, extra);
+        if (ps4_boot_trace) ps4_boot_trace(msg2);
+        return;
+    }
+    LibcManagedSize m{};
+    m.size = sizeof(m);
+    m.version = 1;
+    char msg[300];
+    const int rc = stats(&m);
+    snprintf(msg, sizeof(msg), "[heap] %s: in use %.1f MB (peak %.1f), heap %.1f MB (peak %.1f)%s%s", when,
+             m.cur_inuse / 1048576.0, m.max_inuse / 1048576.0, m.cur_system / 1048576.0, m.max_system / 1048576.0,
+             rc ? " (stats call failed)" : "", extra);
+    if (ps4_boot_trace) ps4_boot_trace(msg);
+}
+
+bool reset_shader_compiler() {
+    static int resets = 0;
+    char msg[160];
+    if (!g_piglet_base || g_shacc_handle < 0 || g_shacc_path.empty()) return false;
+    const int32_t old = g_shacc_handle;
+    int32_t rc = sceKernelStopUnloadModule(old, 0, nullptr, 0, nullptr, nullptr);
+    if (rc < 0) {
+        snprintf(msg, sizeof(msg), "[shaders] compiler reset: unload failed (0x%x), keeping the old one", rc);
+        ps4_log(msg);
+        return false;
+    }
+    int32_t mstart = 0;
+    int32_t nh = -1;
+    if (g_shacc_goldhen) {
+        uint8_t bk[128] = {};
+        goldhen_cmd(2, bk);
+        nh = sceKernelLoadStartModule(g_shacc_path.c_str(), 0, nullptr, 0, nullptr, &mstart);
+        goldhen_cmd(3, bk);
+    } else {
+        nh = sceKernelLoadStartModule(g_shacc_path.c_str(), 0, nullptr, 0, nullptr, &mstart);
+    }
+    if (nh < 0) {
+        snprintf(msg, sizeof(msg), "[shaders] compiler reset: reload FAILED (0x%x) -- no compiler now", nh);
+        ps4_log(msg);
+        return false;
+    }
+    std::memcpy(g_piglet_base + 0xB2E24, &nh, sizeof(nh));
+    g_shacc_handle = nh;
+    snprintf(msg, sizeof(msg), "[shaders] compiler reset #%d: handle 0x%x -> 0x%x", ++resets, old, nh);
+    ps4_log(msg);
+    log_module_map();
+    return true;
 }
 
 bool init_piglet() {
@@ -132,10 +275,13 @@ bool init_piglet() {
             piglet = sceKernelLoadStartModule(pp.c_str(), 0, nullptr, 0, nullptr, &mstart);
             if (piglet >= 0) shacc = sceKernelLoadStartModule(sp.c_str(), 0, nullptr, 0, nullptr, &mstart);
             goldhen_cmd(3, bk);
+            g_shacc_goldhen = true;
         } else {
             shacc = sceKernelLoadStartModule(sp.c_str(), 0, nullptr, 0, nullptr, &mstart);
+            g_shacc_goldhen = false;
         }
         if (piglet >= 0 && shacc >= 0) {
+            g_shacc_path = sp;
             char msg[128]; snprintf(msg, sizeof(msg), "Piglet+Shacc loaded from %s", d); ps4_log(msg);
             break;
         }
@@ -152,8 +298,13 @@ bool init_piglet() {
     pgl.size = sizeof(pgl);
     pgl.flags = ORBIS_PGL_FLAGS_USE_COMPOSITE_EXT | ORBIS_PGL_FLAGS_USE_FLEXIBLE_MEMORY | 0x60;
     pgl.processOrder = 1;
-    pgl.systemSharedMemorySize = 64 * 1024 * 1024;
-    pgl.videoSharedMemorySize = 128 * 1024 * 1024;
+    pgl.systemSharedMemorySize = (uint64_t)g_pgl_system_mb * 1024 * 1024;
+    pgl.videoSharedMemorySize = (uint64_t)g_pgl_video_mb * 1024 * 1024;
+    {
+        char pm[96];
+        snprintf(pm, sizeof(pm), "Piglet: system memory %d MB, video memory %d MB", g_pgl_system_mb, g_pgl_video_mb);
+        ps4_log(pm);
+    }
     pgl.maxMappedFlexibleMemory = 0xFFFFFFFF;
     pgl.drawCommandBufferSize = 16 * 1024 * 1024;
     pgl.lcueResourceBufferSize = 32 * 1024 * 1024;
@@ -248,6 +399,13 @@ bool init_piglet() {
         if (sceKernelDlsym(s_piglet_handle, name, &p) == 0 && p) return p;
         return s_get_proc ? s_get_proc(name) : nullptr;
     });
+    // Sony's extension that hands back a compiled shader (see render_set_piglet_shader_binary).
+    {
+        void* gb = nullptr;
+        if (sceKernelDlsym(piglet, "glPigletGetShaderBinarySCE", &gb) != 0 || !gb) gb = pGetProc ? pGetProc("glPigletGetShaderBinarySCE") : nullptr;
+        gx::render_set_piglet_shader_binary(gb);
+        ps4_log(gb ? "Piglet: glPigletGetShaderBinarySCE found" : "Piglet: glPigletGetShaderBinarySCE NOT found");
+    }
     return true;
 }
 
@@ -311,8 +469,21 @@ int main(int, char**) {
     ps4_log(("stage: iso=" + iso).c_str());
     OrbisUserServiceInitializeParams up{256}; sceUserServiceInitialize(&up);
     if (sceUserServiceGetInitialUser(&g_user_id) < 0) g_user_id = ORBIS_USER_SERVICE_USER_ID_SYSTEM;
+    // The two Piglet sizes have to be known before the driver starts, ahead of the rest of
+    // tuning.txt (read further down, where these lines are skipped).
+    if (FILE* tf = fopen("/data/fzerogx/tuning.txt", "r")) {
+        char line[128];
+        int v;
+        while (fgets(line, sizeof(line), tf)) {
+            if (sscanf(line, " piglet_system_mb = %d", &v) == 1 && v >= 32 && v <= 512) g_pgl_system_mb = v;
+            if (sscanf(line, " piglet_video_mb = %d", &v) == 1 && v >= 64 && v <= 1024) g_pgl_video_mb = v;
+        }
+        fclose(tf);
+    }
     if (!init_piglet()) return 1;
     ps4_log("stage: piglet ok");
+    log_module_map();
+    log_libc_heap("after Piglet start");
     mem_init(); timing_init();
     ps4_log("stage: mem+timing ok");
     scePadInit(); g_pad_handle = scePadOpen(g_user_id, 0, 0, nullptr);
@@ -372,6 +543,37 @@ int main(int, char**) {
                     char pm[64];
                     snprintf(pm, sizeof(pm), "[tuning] shader_prebuild %d", prebuild);
                     if (ps4_boot_trace) ps4_boot_trace(pm);
+                    continue;
+                }
+                char prec[16];
+                if (sscanf(line, " shader_precision = %15s", prec) == 1) {
+                    const bool medium = strcmp(prec, "medium") == 0;
+                    gx::shadergen_set_pixel_mediump(medium);
+                    if (ps4_boot_trace) ps4_boot_trace(medium ? "[tuning] shader_precision medium (pixel shaders)" : "[tuning] shader_precision high");
+                    continue;
+                }
+                int slive;
+                if (sscanf(line, " shader_live = %d", &slive) == 1) {
+                    gx::render_set_shader_live(slive);
+                    char cm[64];
+                    snprintf(cm, sizeof(cm), "[tuning] shader_live %d", slive);
+                    if (ps4_boot_trace) ps4_boot_trace(cm);
+                    continue;
+                }
+                int creset;
+                if (sscanf(line, " compiler_reset = %d", &creset) == 1) {
+                    g_compiler_reset_every = creset < 0 ? 0 : creset;
+                    char cm[64];
+                    snprintf(cm, sizeof(cm), "[tuning] compiler_reset every %d compiles", g_compiler_reset_every);
+                    if (ps4_boot_trace) ps4_boot_trace(cm);
+                    continue;
+                }
+                int iscale;
+                if (sscanf(line, " internal_scale = %d", &iscale) == 1) {
+                    if (iscale >= 1 && iscale <= 4) g_internal_scale = iscale;
+                    char im[64];
+                    snprintf(im, sizeof(im), "[tuning] internal_scale %d (%dx%d)", g_internal_scale, 640 * g_internal_scale, 528 * g_internal_scale);
+                    if (ps4_boot_trace) ps4_boot_trace(im);
                     continue;
                 }
                 int skim_async;
@@ -525,7 +727,9 @@ int main(int, char**) {
         if (ps4_boot_trace) ps4_boot_trace(msg);
     }
     ps4_log("stage: render_init");
-    gx::render_init(2);
+    gx::render_set_heap_log(log_libc_heap);
+    gx::render_set_compiler_reset(g_compiler_reset_every ? reset_shader_compiler : nullptr, g_compiler_reset_every);
+    gx::render_init(g_internal_scale);
     ps4_log("stage: render_init ok");
 
     ps4_log("stage: boot_load");

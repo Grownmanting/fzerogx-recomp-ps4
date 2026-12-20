@@ -106,6 +106,7 @@ struct Program {
     GLint u_vr, u_view, u_crop, u_zproj, u_screen_uv, u_screen_px, u_screen_ripple, u_uvgrad;
     GLint u_points, u_point_off;
     mutable UniformShadow shadow;
+    mutable uint32_t last_used = 0;   // render frame it was last drawn with (PS4 eviction)
 };
 
 // Samples kept per hardware pixel, in each axis. See render_set_internal_scale.
@@ -624,7 +625,9 @@ static std::unordered_map<uint32_t, GLuint> g_samplers;
 static int g_win_w, g_win_h;
 bool g_cull_swap = false;
 
+static void before_compile();
 static GLuint compile(GLenum type, const std::string& src) {
+    if (type == GL_FRAGMENT_SHADER) before_compile();
     GLuint sh = glCreateShader(type);
     const char* p = src.c_str();
     glShaderSource(sh, 1, &p, nullptr);
@@ -705,7 +708,45 @@ static uint64_t driver_id() {
     return hash_str((const char*)glGetString(GL_VERSION), h);
 }
 
+#ifdef __PS4__
+// Sony's compiled shaders, kept in shaders.bin so later boots skip the compiler: Piglet
+// hands a compiled shader back through its GL_SCE_piglet_shader_binary extension
+// (glPigletGetShaderBinarySCE) and takes it again with glShaderBinary, format 2 (as
+// RetroArch's PS4 build does). Which object the getter wants, the fragment shader or the
+// linked program, is found on the first compile by a full round trip (g_sce_mode).
+typedef void (*PglGetShaderBinarySCE)(GLuint, GLsizei, GLsizei*, GLenum*, void*);
+static PglGetShaderBinarySCE g_sce_get = nullptr;
+static void (*g_heap_log)(const char*) = nullptr;
+void render_set_heap_log(void (*fn)(const char*)) { g_heap_log = fn; }
+static int g_sce_mode = 0;   // 0 untested, 1 the shader object, 2 the program, -1 unusable
+struct SceBin { uint32_t fmt = 0; std::vector<uint8_t> data; };
+static std::unordered_map<ShaderKey, SceBin, ShaderKeyHash> g_sce_bins;     // this session's, by key
+static std::unordered_map<ShaderKey, SceBin, ShaderKeyHash> g_sce_stored;   // read from shaders.bin
+void render_set_piglet_shader_binary(void* fn) { g_sce_get = (PglGetShaderBinarySCE)fn; }
+// Live programs kept at most (tuning shader_live; 0 = no limit). Each costs ~32 KB of the
+// system's 13.4 MB internal heap, which Sony's compiler also needs several MB of: with
+// ~185 alive a compile ran out of it and crashed. Programs whose binary is stored are
+// released when unused, and made again from the binary (~0.1 ms) when next drawn.
+static int g_live_cap = 120;
+void render_set_shader_live(int n) { g_live_cap = n > 0 ? n : 0; }
+static void sce_evict_for_room();
+#endif
+
 static void shader_cache_write_record(FILE* f, const ShaderKey& k, uint64_t src_hash, GLuint prog) {
+#ifdef __PS4__
+    {
+        fwrite(&k, sizeof(k), 1, f);
+        fwrite(&src_hash, sizeof(src_hash), 1, f);
+        auto it = g_sce_bins.find(k);
+        const uint32_t fmt = it != g_sce_bins.end() ? it->second.fmt : 0;
+        const uint32_t len = it != g_sce_bins.end() ? (uint32_t)it->second.data.size() : 0;
+        fwrite(&fmt, sizeof(fmt), 1, f);
+        fwrite(&len, sizeof(len), 1, f);
+        if (len) fwrite(it->second.data.data(), len, 1, f);
+        (void)prog;
+        return;
+    }
+#endif
     fwrite(&k, sizeof(k), 1, f);
     fwrite(&src_hash, sizeof(src_hash), 1, f);
     uint32_t fmt = 0, len = 0;
@@ -743,7 +784,23 @@ static void shader_cache_write_header(FILE* f) {
 // Starts compiling and linking a program from source. Nothing here waits for the result:
 // with parallel compilation (g_parallel_compile) the GL builds it in the background, and
 // finish_program, or any query of the program, waits for it.
+// The PS4's compiler swap (see reset_shader_compiler in ps4_main.cpp): before a compile,
+// once `every` have been made since the last swap. Not with the background compile thread,
+// which could be inside the compiler at the time.
+static bool (*g_compiler_reset)() = nullptr;
+static int g_compiler_reset_every = 0, g_compiles_since_reset = 0;
+static bool g_cthread_wanted = false;
+void render_set_compiler_reset(bool (*fn)(), int every) { g_compiler_reset = fn; g_compiler_reset_every = every; }
+static void before_compile() {
+    if (!g_compiler_reset || g_cthread_wanted) return;
+    if (++g_compiles_since_reset <= g_compiler_reset_every) return;
+    glFinish();
+    if (!g_compiler_reset()) g_compiler_reset = nullptr;   // failed once: don't keep trying
+    g_compiles_since_reset = 1;
+}
+
 static GLuint start_program(const std::string& src, GLuint* fs_out) {
+    before_compile();
     if (getenv("GCN_DUMP_SHADERS")) fprintf(stderr, "---- shader %zu ----\n%s\n", g_programs.size(), src.c_str());
     GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
     const char* text = src.c_str();
@@ -811,6 +868,79 @@ static bool finish_program(GLuint p, GLuint fs, const std::string& src) {
     return true;
 }
 
+#ifdef __PS4__
+static bool sce_fetch(GLuint handle, SceBin& out) {
+    std::vector<uint8_t> buf(256 * 1024);   // only while fetching: a shader is ~6 KB
+    GLsizei len = 0;
+    GLenum fmt = 0;
+    while (glGetError() != GL_NO_ERROR) {}
+    g_sce_get(handle, (GLsizei)buf.size(), &len, &fmt, buf.data());
+    const GLenum e = glGetError();
+    if (e != GL_NO_ERROR || len <= 0 || (size_t)len > buf.size()) return false;
+    out.fmt = fmt ? (uint32_t)fmt : 2u;
+    out.data.assign(buf.begin(), buf.begin() + len);
+    return true;
+}
+// A program from a stored fragment shader and the shared vertex shader; 0 if refused.
+static GLuint sce_program_from(const SceBin& b, GLint* shader_ok = nullptr) {
+    while (glGetError() != GL_NO_ERROR) {}
+    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderBinary(1, &fs, (GLenum)b.fmt, b.data.data(), (GLsizei)b.data.size());
+    GLint ok = 0;
+    glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+    if (shader_ok) *shader_ok = ok;
+    if (!ok) {
+        glDeleteShader(fs);
+        while (glGetError() != GL_NO_ERROR) {}
+        return 0;
+    }
+    GLuint p = glCreateProgram();
+    glAttachShader(p, g_vs);
+    glAttachShader(p, fs);
+    glBindAttribLocation(p, 0, "a_pos");
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    glDeleteShader(fs);
+    if (!ok) {
+        glDeleteProgram(p);
+        while (glGetError() != GL_NO_ERROR) {}
+        return 0;
+    }
+    return p;
+}
+// After a compile that linked: keep its binary. The first one also finds out how.
+static void sce_capture(const ShaderKey& k, GLuint p, GLuint fs) {
+    if (!g_sce_get || g_sce_mode < 0) return;
+    SceBin b;
+    if (g_sce_mode == 0) {
+        char msg[220];
+        for (int mode = 1; mode <= 2 && g_sce_mode == 0; mode++) {
+            SceBin t;
+            const bool got = sce_fetch(mode == 1 ? fs : p, t);
+            GLint loaded = 0;
+            GLuint q = got ? sce_program_from(t, &loaded) : 0;
+            snprintf(msg, sizeof(msg), "[shaders] binary test via the %s: %s%u bytes, format 0x%X, loads %s, links %s",
+                     mode == 1 ? "shader" : "program", got ? "" : "nothing returned, ", got ? (unsigned)t.data.size() : 0u,
+                     got ? t.fmt : 0u, loaded ? "yes" : "no", q ? "yes" : "no");
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+            if (q) {
+                glDeleteProgram(q);
+                g_sce_mode = mode;
+                b = std::move(t);
+            }
+        }
+        if (g_sce_mode == 0) {
+            g_sce_mode = -1;
+            if (ps4_boot_trace) ps4_boot_trace("[shaders] binaries unusable: compiling every time as before");
+            return;
+        }
+    } else if (!sce_fetch(g_sce_mode == 1 ? fs : p, b)) {
+        return;
+    }
+    g_sce_bins[k] = std::move(b);
+}
+#endif
+
 // Compiles a program from source, or restores it from a binary when one is given and
 // the driver accepts it. Returns 0 if the binary was refused.
 static GLuint build_program(const ShaderKey& k, const std::string& src, const uint8_t* bin, uint32_t fmt, uint32_t len) {
@@ -829,6 +959,13 @@ static GLuint build_program(const ShaderKey& k, const std::string& src, const ui
 #endif
     GLuint fs;
     GLuint p = start_program(src, &fs);
+#ifdef __PS4__
+    {
+        GLint linked = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &linked);
+        if (linked) sce_capture(k, p, fs);
+    }
+#endif
     if (!finish_program(p, fs, src)) return 0;
     (void)k;
     return p;
@@ -1013,6 +1150,12 @@ static void shader_cache_open() {
                 auto it = g_prebuild_seen.find(r.k);
                 if (it == g_prebuild_seen.end()) g_prebuild_seen.emplace(r.k, std::make_pair(1, (int)g_prebuild_seen.size()));
                 else it->second.first++;
+                // A stored binary, if it was made from the shader this build would generate.
+                if (r.len && L.same_driver && program_src_hash(gen_pixel_shader(r.k).c_str()) == r.src_hash) {
+                    SceBin& sb = g_sce_stored[r.k];
+                    sb.fmt = r.fmt;
+                    sb.data.assign(r.bin, r.bin + r.len);
+                }
             }
 #endif
             // Whether the stored binaries will be taken, judged by the first: they all
@@ -1136,7 +1279,11 @@ bool render_shader_cache_step(double budget_ms, int* done, int* total) {
             } else {
                 const auto t_rec = std::chrono::steady_clock::now();
                 std::string src = gen_pixel_shader(r.k);
+#ifdef __PS4__
+                const bool bin_ok = false;   // ps4_prebuild loads Sony's binaries (glShaderBinary)
+#else
                 const bool bin_ok = L.same_driver && r.len && program_src_hash(src.c_str()) == r.src_hash;
+#endif
                 if (GLuint prog = bin_ok ? build_program(r.k, src, r.bin, r.fmt, r.len) : 0) {
                     L.from_binary++;
                     register_program(r.k, prog);
@@ -1180,6 +1327,11 @@ bool render_shader_cache_step(double budget_ms, int* done, int* total) {
                     for (auto& kv : g_programs)
                         shader_cache_write_record(f, kv.first, program_src_hash(gen_pixel_shader(kv.first).c_str()),
                                                   kv.second.prog);
+#ifdef __PS4__
+                    for (auto& kv : g_sce_bins)   // released ones, kept only as binaries
+                        if (!g_programs.count(kv.first))
+                            shader_cache_write_record(f, kv.first, program_src_hash(gen_pixel_shader(kv.first).c_str()), 0);
+#endif
                     fclose(f);
                 }
             }
@@ -1223,11 +1375,25 @@ static void ps4_prebuild() {
     for (auto& kv : g_prebuild_seen) order.push_back({{-kv.second.first, kv.second.second}, kv.first});
     std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     const auto t0 = std::chrono::steady_clock::now();
-    int built = 0, failed = 0;
+    int built = 0, failed = 0, from_bin = 0, bin_refused = 0;
     for (auto& e : order) {
-        if (built + failed >= g_prebuild || g_shacc_compiles >= g_shacc_cap) break;
         const ShaderKey& k = e.second;
         if (g_programs.count(k)) continue;
+        auto sit = g_sce_stored.find(k);
+        if (sit != g_sce_stored.end() && g_live_cap && (int)g_programs.size() >= g_live_cap - 16) {
+            g_sce_bins[k] = std::move(sit->second);   // kept for later; made when first drawn
+            continue;
+        }
+        if (sit != g_sce_stored.end()) {
+            if (GLuint prog = sce_program_from(sit->second)) {
+                register_program(k, prog);
+                g_sce_bins[k] = std::move(sit->second);
+                from_bin++;
+                continue;
+            }
+            bin_refused++;
+        }
+        if (built + failed >= g_prebuild || g_shacc_compiles >= g_shacc_cap) continue;
         g_shacc_compiles++;
         std::string src = gen_pixel_shader(k);
         GLuint prog = build_program(k, src, nullptr, 0, 0);
@@ -1236,10 +1402,30 @@ static void ps4_prebuild() {
         if (g_shacc_release && glad_glReleaseShaderCompiler) glReleaseShaderCompiler();
         built++;
     }
-    char msg[160];
-    snprintf(msg, sizeof(msg), "[shaders] built %d of the %zu known shaders at startup in %.1f s (%d failed; compile count %d of cap %d)",
-             built, order.size(), ms_since(t0) / 1000.0, failed, g_shacc_compiles, g_shacc_cap);
+    char msg[220];
+    snprintf(msg, sizeof(msg), "[shaders] built %d of the %zu known shaders at startup in %.1f s (%d from binaries, %d compiled, %d failed, %d binaries refused; compile count %d of cap %d)",
+             from_bin + built, order.size(), ms_since(t0) / 1000.0, from_bin, built, failed, bin_refused, g_shacc_compiles, g_shacc_cap);
     if (ps4_boot_trace) ps4_boot_trace(msg);
+    // Newly compiled ones have binaries now: write the file again with every known key,
+    // each with its binary where there is one.
+    if (built > 0 && g_sce_mode > 0 && !g_shader_cache_path.empty()) {
+        if (FILE* f = fopen(g_shader_cache_path.c_str(), "wb")) {
+            shader_cache_write_header(f);
+            int with = 0;
+            for (auto& e : order) {
+                shader_cache_write_record(f, e.second, program_src_hash(gen_pixel_shader(e.second).c_str()), 0);
+                with += g_sce_bins.count(e.second) ? 1 : 0;
+            }
+            fclose(f);
+            snprintf(msg, sizeof(msg), "[shaders] saved %d binaries of %zu shaders to the cache", with, order.size());
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+        }
+    }
+    g_sce_stored.clear();
+    if (g_heap_log) {
+        snprintf(msg, sizeof(msg), "after %zu shaders at startup", g_programs.size());
+        g_heap_log(msg);
+    }
     g_prebuild_seen.clear();
 }
 #endif
@@ -1289,7 +1475,6 @@ void render_set_async_shaders(bool on) { g_async_wanted = on; }
 // left out, as with parallel compilation on other drivers (a few frames without that
 // object, rather than a freeze).
 static bool (*g_cthread_make_current)() = nullptr;
-static bool g_cthread_wanted = false;
 static int g_cthread_state = 0;   // 0 not started, 1 running, -1 could not start
 struct CJob { ShaderKey k; std::string src; GLuint prog = 0, fs = 0; };
 static std::mutex g_cthread_mutex;
@@ -1345,6 +1530,15 @@ static const Program* get_program(const ShaderKey& k) {
     auto it = g_programs.find(k);
     if (it != g_programs.end()) return &it->second;
 #ifdef __PS4__
+    {
+        auto bit = g_sce_bins.find(k);
+        if (bit != g_sce_bins.end()) {
+            sce_evict_for_room();
+            if (GLuint p = sce_program_from(bit->second)) return &register_program(k, p);
+        } else {
+            sce_evict_for_room();   // a compile is coming: give the compiler room
+        }
+    }
     auto pick_best_fallback = [&](const ShaderKey& target) -> const Program* {
         auto tex_mask_of = [](const ShaderKey& sk) -> uint32_t {
             uint32_t m = 0;
@@ -1421,7 +1615,28 @@ static const Program* get_program(const ShaderKey& k) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!g_parallel_compile) {
         std::string src = gen_pixel_shader(k);
+#ifdef __PS4__
+        // A compile during play. Sony's compiler has crashed here while a track was
+        // loading (null read inside the driver), so: say which one in the boot trace
+        // first, let the GPU finish what it has queued so the driver isn't juggling
+        // both, and hand the compiler's memory back afterwards. These are rare, so
+        // the wait costs nothing in normal play.
+        {
+            static int in_play = 0;
+            char msg[160];
+            snprintf(msg, sizeof(msg), "[shaders] compiling during play #%d (program %zu, %zu chars, compile count %d)",
+                     ++in_play, g_programs.size(), src.size(), g_shacc_compiles);
+            if (ps4_boot_trace) ps4_boot_trace(msg);
+            if (g_heap_log) g_heap_log("before compile");
+            glFinish();
+        }
+#endif
         GLuint p = build_program(k, src, nullptr, 0, 0);
+#ifdef __PS4__
+        if (g_shacc_release && glad_glReleaseShaderCompiler) glReleaseShaderCompiler();
+        if (ps4_boot_trace) ps4_boot_trace(p ? "[shaders] compiled during play: ok" : "[shaders] compiled during play: failed");
+        if (g_heap_log) g_heap_log("after compile");
+#endif
         if (!p && !g_programs.empty()) {
             const uint32_t want_stages = (k.genmode >> 10) & 15;
             const Program* best = &g_programs.begin()->second;
@@ -2271,6 +2486,38 @@ struct AppliedState {
     bool hud_depth;
 };
 static AppliedState g_applied;
+#ifdef __PS4__
+static void sce_evict_for_room() {
+    if (g_sce_mode <= 0 || !g_live_cap || (int)g_programs.size() < g_live_cap) return;
+    std::vector<std::pair<uint32_t, ShaderKey>> old;
+    for (const auto& kv : g_programs)
+        if (kv.second.last_used + 2 < g_render_frame && g_sce_bins.count(kv.first)) old.push_back({kv.second.last_used, kv.first});
+    std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    int released = 0;
+    for (const auto& o : old) {
+        if ((int)g_programs.size() <= g_live_cap - 16) break;
+        auto it = g_programs.find(o.second);
+        if (it == g_programs.end()) continue;
+        const GLuint pid = it->second.prog;
+        // Stand-ins for failed builds share a program: they go with it.
+        for (auto jt = g_programs.begin(); jt != g_programs.end();) {
+            if (jt->second.prog == pid) jt = g_programs.erase(jt);
+            else ++jt;
+        }
+        glDeleteProgram(pid);
+        released++;
+    }
+    if (released) {
+        g_applied.valid = false;   // it may have pointed at one of them
+        static int logged = 0;
+        if (++logged <= 30 && ps4_boot_trace) {
+            char msg[120];
+            snprintf(msg, sizeof(msg), "[shaders] released %d unused programs (%zu alive, cap %d)", released, g_programs.size(), g_live_cap);
+            ps4_boot_trace(msg);
+        }
+    }
+}
+#endif
 // What GL's face culling is set to: -1 unknown, 0 off, 1 front, 2 back, 3 both. Kept apart
 // from g_applied because GL culls polygons only: a line or a point leaves it as it is, so a
 // game alternating filled faces with outlines -- a 3D map, thousands of draws a frame -- need
@@ -2522,6 +2769,7 @@ static void apply_state(const PixelState& st, int prim) {
     g_draw_skip = !ready;
     if (!ready) return;
     const Program& pr = *ready;
+    pr.last_used = g_render_frame;
     if (!same) {
         g_astat.program++;
         glUseProgram(pr.prog);

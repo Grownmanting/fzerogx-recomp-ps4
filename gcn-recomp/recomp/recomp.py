@@ -222,13 +222,39 @@ _IRQ_MARK, _IDLE_MARK = '@@IRQ_L@@', '@@IDLE_L@@'
 # calls the registers stay in host registers. GCN_LOCAL_CALLS=0 keeps such functions out.
 _LOCAL_CALLS = os.environ.get('GCN_LOCAL_CALLS', '1') != '0'
 _re_call = re.compile(r'\b(fn_[0-9A-Fa-f]+)\(c\);')
+# Indirect calls (through CTR or LR, read from the CPU struct) are calls like the others.
+_re_icall = re.compile(r'call_indirect\(c, (t|c->ctr|c->lr)\);')
+_ICALL_TOK = {'t': 'ICALL_T', 'c->ctr': 'ICALL_CTR', 'c->lr': 'ICALL_LR'}
+_ICALL_ARG = {v: k for k, v in _ICALL_TOK.items()}
+# Runtime helpers that take the CPU but touch only the FPSCR and the FPRF bookkeeping,
+# never a register held in a local: the float-to-integer conversions that set the
+# rounding mode around them use these.
+_SAFE_HELPERS = ('hle_set_fpscr(c,', 'FPSCR_READ(c)', 'FCTIW(c,')
 _re_callmark = re.compile(r'@@CALL_L:(\w+)@@')
+
+_skip = []          # why the last localize() returned None (for the report)
+_skipped = []       # (function, reasons) for localize_skipped.txt
+_re_blocker = re.compile(r'(\w+)\s*\(\s*c\s*[,)]|&c->\w+|GCN_SETJMP|\bc\s*[,)]')
+
+
+def _blockers(checked):
+    """What in the text keeps the function out: the helpers it hands the CPU to."""
+    found = []
+    for m in _re_blocker.finditer(checked):
+        if m.group(1):
+            found.append(m.group(1) + '(c)')
+        else:
+            found.append(m.group(0).strip().rstrip(',)'))
+    return found
+
 
 def localize(lines):
     """lines: a function's body (instruction lines, labels). Returns the rewritten body,
     or None to keep it as it is."""
     text = '\n'.join(lines)
+    _skip.clear()
     if 'RET()' not in text:
+        _skip.append('never returns (no RET)')
         return None
     # psq_load/psq_store take the CPU and a register number; they become macros on locals.
     psq = _re_psq.findall(text)
@@ -242,7 +268,14 @@ def localize(lines):
     if _LOCAL_CALLS and _re_call.search(body):
         body = _re_call.sub(lambda m: f'@@CALL_L:{m.group(1)}@@', body)
         calls = True
-    if _re_bad.search(body.replace('PSQ_LOAD_L(c,', '').replace('PSQ_STORE_L(c,', '')):
+    if _LOCAL_CALLS and _re_icall.search(body):
+        body = _re_icall.sub(lambda m: f'@@CALL_L:{_ICALL_TOK[m.group(1)]}@@', body)
+        calls = True
+    checked = body.replace('PSQ_LOAD_L(c,', '').replace('PSQ_STORE_L(c,', '')
+    for h in _SAFE_HELPERS:
+        checked = checked.replace(h, '')
+    if _re_bad.search(checked):
+        _skip.extend(_blockers(checked) or ['passes the CPU somewhere'])
         return None
     rs = set(map(int, _re_r.findall(text)))
     fs = set(map(int, _re_f.findall(text)))
@@ -256,6 +289,7 @@ def localize(lines):
         if kind == 'load':
             wf.add(n); wp.add(n)
     if not (rs or fs or ps):
+        _skip.append('uses no registers')
         return None
     body = _re_r.sub(lambda m: f'_r{m.group(1)}', body)
     body = _re_f.sub(lambda m: f'_f{m.group(1)}', body)
@@ -272,6 +306,7 @@ def localize(lines):
     if loops or calls:
         out = _sync_points(body.split('\n'), every, written, store, load, qload)
         if out is None:
+            _skip.append('jumps to a label outside the function')
             return None
     else:
         wb = store(written)
@@ -358,7 +393,14 @@ def _sync_points(lines, every, written, store, load, qload):
         changed = False
         for i in range(n - 1, -1, -1):
             nout = set().union(*(nin[j] for j in succ[i])) if succ[i] else set()
-            v = uses[i] | (spill[i] if marked[i] else set()) | (nout - kills[i])
+            if uncond_call[i]:
+                # A call is where the need stops: whatever is read after it is reloaded
+                # after it, so what lies beyond does not need the local kept fresh up to
+                # here. (What a later write-back stores counts as read where it is, so a
+                # register that may be stale is never stored over the callee's value.)
+                v = uses[i] | spill[i]
+            else:
+                v = uses[i] | (spill[i] if marked[i] else set()) | (nout - kills[i])
             if v != nin[i]:
                 nin[i] = v
                 changed = True
@@ -369,7 +411,8 @@ def _sync_points(lines, every, written, store, load, qload):
             res.append(l)
             continue
         nout = set().union(*(nin[j] for j in succ[i])) if succ[i] else set()
-        after = nout | uses[i] | spill[i]
+        tail = l[l.rfind('@@') + 2:] if '@@' in l else ''
+        after = nout | ({(k, int(x)) for k, x in _re_loc.findall(tail)} & every)
         sp = store(spill[i])
         parts, pos, prev_call = [], 0, False
         for m in _re_mark.finditer(l):
@@ -377,7 +420,9 @@ def _sync_points(lines, every, written, store, load, qload):
             tok = m.group(0)
             if m.group(1):
                 rl = load(after)
-                parts.append('{ ' + sp + f' {m.group(1)}(c); ' + rl + (' ' + qload if qload else '') + ' }')
+                callee = (f'call_indirect(c, {_ICALL_ARG[m.group(1)]});' if m.group(1) in _ICALL_ARG
+                          else f'{m.group(1)}(c);')
+                parts.append('{ ' + sp + f' {callee} ' + rl + (' ' + qload if qload else '') + ' }')
                 prev_call = True
             elif tok == '@@IRQ_L@@':
                 parts.append('if (UNLIKELY(irq_due())) { ' + sp + ' irq_poll(c); ' + full + ' }')
@@ -531,10 +576,53 @@ def main():
     def cname(addr):
         return f'fn_{addr:08X}'
 
+    # The compiler's register save/restore helpers (_savegpr_N, _restgpr_N, _savefpr_N,
+    # _restfpr_N: a run of stw/lwz/stfd/lfd off r11, then blr), called at the start and end
+    # of most larger functions, are written into the caller instead of called: the same
+    # instructions, translated as they would be in the helper, without the call and --
+    # with the registers in locals -- without storing and reloading them around it.
+    # GCN_INLINE_SAVES=0 at configure time calls them as before.
+    inline_saves = os.environ.get('GCN_INLINE_SAVES', '1') != '0'
+    helper_cache = {}
+
+    def save_helper(t):
+        if t in helper_cache:
+            return helper_cache[t]
+        code = None
+        if inline_saves and t not in special_calls:
+            body, a = [], t
+            try:
+                for _ in range(40):
+                    i = dol.read32(a)
+                    if i == 0x4E800020:          # blr
+                        code = body or None
+                        break
+                    if (i >> 26) not in (32, 36, 50, 54) or ((i >> 16) & 31) != 11:
+                        break
+                    if a in patches or a in steps or a in relocs:
+                        break
+                    one = ppc.translate(a, i)
+                    if is_store(i):
+                        one += f' WATCH_STORE(0x{a:08X}u, {store_ea(i)});'
+                    if is_load(i):
+                        one = f'WATCH_LOAD(0x{a:08X}u, {load_ea(i)}); ' + one
+                    body.append(one)
+                    a += 4
+            except Exception:
+                code = None
+        helper_cache[t] = code
+        return code
+
+    inlined_saves = [0]
+
     def emit_call(pc, t, link):
         s = ''
         if link:
             s += f'c->lr = 0x{pc + 4:08X}u; '
+            h = save_helper(t)
+            if h:
+                inlined_saves[0] += 1
+                return s + '{ ' + ' '.join(h) + ' }'
         if t in by_addr or func_containing(t):
             s += f'{cname(t)}(c);'
         else:
@@ -715,6 +803,10 @@ def main():
                 _new = localize(out[_body_at:])
                 if _new is not None:
                     out[_body_at:] = _new
+                else:
+                    _skipped.append((cname(f.addr), sorted(set(_skip))))
+            elif _LOCAL_REGS:
+                _skipped.append((cname(f.addr), ['several entry points']))
             out.append('}')
             if multi:
                 for e in f.entries:
@@ -768,6 +860,24 @@ def main():
         'set(RECOMP_SOURCES\n' + '\n'.join(f'  ${{RECOMP_GEN_DIR}}/{f}' for f in files + ['recomp_table.c']) + '\n)\n')
 
     print(f'functions: {len(funcs)}  jumptable targets: {jt_count}  extra indirect targets: {extra_targets}', file=sys.stderr)
+    if _LOCAL_REGS and _skipped:
+        from collections import Counter
+        why = Counter()
+        for _n, rs_ in _skipped:
+            for r_ in rs_:
+                why[r_] += 1
+        with open(os.path.join(outdir, 'localize_skipped.txt'), 'w') as fh:
+            fh.write(f'{len(_skipped)} functions keep their registers in the CPU struct.\n\n')
+            fh.write('Reasons (a function can have several):\n')
+            for r_, k in why.most_common():
+                fh.write(f'  {k:5}  {r_}\n')
+            fh.write('\nFunctions:\n')
+            for _n, rs_ in sorted(_skipped):
+                fh.write(f'{_n}  ' + ', '.join(rs_) + '\n')
+        print('registers not in locals, top reasons: ' +
+              '; '.join(f'{r_} {k}' for r_, k in why.most_common(8)) +
+              f'  (all: {os.path.join(outdir, "localize_skipped.txt")})', file=sys.stderr)
+    print(f'register save/restore helpers written in place: {inlined_saves[0]} calls', file=sys.stderr)
     print(f'registers in locals: {local_regs_count[0]} of {local_regs_count[1]} functions ({local_regs_count[2]} with loops, {local_regs_count[3]} with calls)', file=sys.stderr)
     for k, v in stats.items():
         print(f'  {k}: {v}', file=sys.stderr)
