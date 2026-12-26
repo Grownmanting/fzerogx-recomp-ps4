@@ -15,6 +15,7 @@
 #include "mmu.h"
 #include "platform.h"
 #include "input_log.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -384,7 +385,58 @@ static void irq_deliver(CPU* c, uint32_t exc) {
 }
 
 void fifo_skim_poll();
+#ifdef __PS4__
+// Stack sampler (tuning stack_sample=1): about once a millisecond the guest's PowerPC
+// back-chain (each frame's saved stack pointer at [sp], its return address at [sp+4]) is
+// walked, and the return addresses are counted by depth from the outermost frame. Every
+// 10 s the most frequent per depth go to the boot trace: the game's main loop and how its
+// time splits between its calls -- logic against drawing.
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
+bool g_stack_sample = false;
+static void stack_sample(CPU* c) {
+    static std::chrono::steady_clock::time_point next, report;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return;
+    next = now + std::chrono::microseconds(1000);
+    constexpr int kDepth = 10, kMax = 48;
+    static std::unordered_map<uint32_t, uint32_t> counts[kDepth];
+    static uint32_t samples;
+    uint32_t chain[kMax];
+    int n = 0;
+    uint32_t sp = c->r[1];
+    auto ok = [](uint32_t a) { return (a & 3) == 0 && a >= 0x80000000u && a < 0x81800000u; };
+    while (n < kMax && ok(sp)) {
+        const uint32_t up = LD32(sp);
+        if (!ok(up) || up <= sp || up - sp > 0x40000) break;
+        chain[n++] = LD32(up + 4);
+        sp = up;
+    }
+    if (n) {
+        samples++;
+        for (int d = 0; d < kDepth && d < n; d++) counts[d][chain[n - 1 - d]]++;
+    }
+    if (report.time_since_epoch().count() == 0) report = now + std::chrono::seconds(10);
+    if (now < report) return;
+    report = now + std::chrono::seconds(10);
+    char line[400];
+    snprintf(line, sizeof(line), "[stack] %u samples (depth 0 = outermost)", samples);
+    if (ps4_boot_trace) ps4_boot_trace(line);
+    for (int d = 0; d < kDepth; d++) {
+        std::vector<std::pair<uint32_t, uint32_t>> v(counts[d].begin(), counts[d].end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        int off = snprintf(line, sizeof(line), "[stack] d%d:", d);
+        for (size_t i = 0; i < v.size() && i < 6; i++)
+            off += snprintf(line + off, sizeof(line) - off, " %08X %.0f%%", v[i].first, samples ? v[i].second * 100.0 / samples : 0.0);
+        if (ps4_boot_trace) ps4_boot_trace(line);
+        counts[d].clear();
+    }
+    samples = 0;
+}
+#endif
 extern "C" void irq_poll(CPU* c) {
+#ifdef __PS4__
+    if (g_stack_sample) stack_sample(c);
+#endif
     if (g_quit) plat_thread_exit();
     debug_guest_check("interrupt poll");
     fifo_skim_poll();   // syncs the skim thread has met (gx/fifo.cpp)

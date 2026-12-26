@@ -248,6 +248,15 @@ def _blockers(checked):
     return found
 
 
+# FPRF (the class of the last float result) is only read through FPSCR_READ. Games read it
+# rarely, but F-Zero GX does (turning it off everywhere broke its camera), and they read it
+# right after the operation it classifies, in the same function. So it is recorded only in
+# functions that read the FPSCR. GCN_FPRF_LOCAL=0 records it everywhere, as before.
+import re as _re_fprf
+_FPRF_LOCAL = os.environ.get('GCN_FPRF_LOCAL', '1') == '1'
+_FPRF_RE = _re_fprf.compile(r' c->fprf_v = v[01]?; c->fprf_pending = [12];')
+
+
 def localize(lines):
     """lines: a function's body (instruction lines, labels). Returns the rewritten body,
     or None to keep it as it is."""
@@ -798,6 +807,12 @@ def main():
                 out.append(f'\tENTER(0x{f.addr:08X}u);')
             _body_at = len(out)
             emit_body(f, out)
+            if _FPRF_LOCAL and not any('FPSCR_READ' in l for l in out[_body_at:]):
+                # Nothing in this function reads the FPSCR, so the FPRF record of its float
+                # results is only ever overwritten: drop those two stores per float operation.
+                for _i in range(_body_at, len(out)):
+                    if 'fprf_' in out[_i]:
+                        out[_i] = _FPRF_RE.sub('', out[_i])
             local_regs_count[1] += 1
             if _LOCAL_REGS and not multi:
                 _new = localize(out[_body_at:])

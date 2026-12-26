@@ -535,8 +535,13 @@ def cr1(rc):
 
 # An arithmetic result sets FPSCR[FPRF]; it is recorded here and classified only when the
 # FPSCR is read (FPSCR_READ in runtime/recomp.h).
-FPRF_S = ' c->fprf_v = v; c->fprf_pending = 2;'
-FPRF_D = ' c->fprf_v = v; c->fprf_pending = 1;'
+# Recording it costs two stores to the CPU struct on every float operation. Turning it off
+# (GCN_TRACK_FPRF=0 when generating the code) was tried on F-Zero GX and broke it: the camera
+# went NaN, so something in the game does read FPRF. Leave it on.
+import os as _os
+TRACK_FPRF = _os.environ.get('GCN_TRACK_FPRF', '1') == '1'
+FPRF_S = ' c->fprf_v = v; c->fprf_pending = 2;' if TRACK_FPRF else ''
+FPRF_D = ' c->fprf_v = v; c->fprf_pending = 1;' if TRACK_FPRF else ''
 
 
 def translate59(pc, i, d, a, b, cc, rc):
@@ -628,7 +633,7 @@ def translate4(pc, i, d, a, b, cc, rc):
         fprf = ''
         if rnd:
             e0, e1 = f'(double)(float)({e0})', f'(double)(float)({e1})'
-            fprf = ' c->fprf_v = v0; c->fprf_pending = 2;'
+            fprf = ' c->fprf_v = v0; c->fprf_pending = 2;' if TRACK_FPRF else ''
         return f'{{ double v0 = {e0}, v1 = {e1}; {F(d)} = v0; {P1(d)} = v1;{fprf} }}' + cr1(rc)
 
     if xo6 in (6, 7, 38, 39):  # psq_lx psq_stx psq_lux psq_stux

@@ -1,1 +1,2 @@
 # addr name  -- functions named by hand, overriding analysis/symbols.txt
+80023D00 AXFXReverbChannel   # AX reverb, one channel per block (src/ax_reverb.cpp)

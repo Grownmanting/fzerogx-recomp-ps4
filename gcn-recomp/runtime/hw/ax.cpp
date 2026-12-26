@@ -6,6 +6,10 @@
 #include <algorithm>
 #include <initializer_list>
 #include <string>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -276,7 +280,19 @@ void output(uint32_t surround_addr, uint32_t lr_addr) {
 
 void ax_init() {}
 
+// Measurement hook (F-Zero GX PS4 build, task_profile=1): the host's share of an audio
+// frame, timed with the game's call-site profiler when it is linked in.
+extern "C" __attribute__((weak)) void gcn_site_begin(CPU*, uint32_t);
+extern "C" __attribute__((weak)) void gcn_site_end(CPU*, uint32_t);
+static void ax_process_cmdlist_body(uint32_t addr, uint16_t size);
 void ax_process_cmdlist(uint32_t addr, uint16_t size) {
+    if (!gcn_site_begin) { ax_process_cmdlist_body(addr, size); return; }
+    gcn_site_begin(nullptr, 0xA0000001u);
+    ax_process_cmdlist_body(addr, size);
+    gcn_site_end(nullptr, 0xA0000001u);
+}
+
+static void ax_process_cmdlist_body(uint32_t addr, uint16_t size) {
     uint32_t pb_addr = 0;
     uint32_t p = addr, end = addr + size + 64;
     auto rd = [&]() { uint16_t v = mem_r16(p); p += 2; return v; };
@@ -340,4 +356,67 @@ void ax_process_cmdlist(uint32_t addr, uint16_t size) {
         }
         }
     }
+}
+
+// ---- mixing on a worker thread ----
+// On the GameCube the DSP mixes a frame while the CPU carries on; mixing in the mail
+// write put that work on the game thread, about a millisecond per drawn frame. The
+// worker runs the same code on the same data, so the result is identical as long as the
+// guest does not read what the mix writes (voice blocks, aux and output buffers) before
+// the join; the AX library does not, since the real DSP would still be working then.
+namespace {
+std::atomic<bool> g_ax_async{true};   // tested on F-Zero GX PS4: same sound, ~1 ms per frame off the game thread
+std::atomic<bool> g_ax_busy{false};
+std::mutex g_ax_mu;
+std::condition_variable g_ax_cv;
+bool g_ax_job = false;
+uint32_t g_ax_job_addr;
+uint16_t g_ax_job_size;
+
+void ax_worker() {
+    for (;;) {
+        uint32_t a;
+        uint16_t sz;
+        {
+            std::unique_lock<std::mutex> lk(g_ax_mu);
+            g_ax_cv.wait(lk, [] { return g_ax_job; });
+            a = g_ax_job_addr;
+            sz = g_ax_job_size;
+        }
+        ax_process_cmdlist_body(a, sz);
+        {
+            std::lock_guard<std::mutex> lk(g_ax_mu);
+            g_ax_job = false;
+            g_ax_busy.store(false, std::memory_order_release);
+        }
+        g_ax_cv.notify_all();
+    }
+}
+}  // namespace
+
+void ax_set_async(bool on) {
+    if (!on) ax_join();
+    g_ax_async = on;
+}
+
+void ax_join() {
+    if (!g_ax_busy.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lk(g_ax_mu);
+    g_ax_cv.wait(lk, [] { return !g_ax_busy.load(std::memory_order_acquire); });
+}
+
+bool ax_submit(uint32_t addr, uint16_t size) {
+    if (!g_ax_async) return false;
+    ax_join();
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(ax_worker).detach(); });
+    {
+        std::lock_guard<std::mutex> lk(g_ax_mu);
+        g_ax_job_addr = addr;
+        g_ax_job_size = size;
+        g_ax_job = true;
+        g_ax_busy.store(true, std::memory_order_release);
+    }
+    g_ax_cv.notify_all();
+    return true;
 }

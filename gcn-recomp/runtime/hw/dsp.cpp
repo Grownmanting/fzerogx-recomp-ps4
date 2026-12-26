@@ -2,6 +2,7 @@
 // (see dsp_hle.cpp) - this file only models the CPU-side registers.
 #include "../runtime.h"
 #include "dsp_hle.h"
+#include "ax.h"
 #include <algorithm>
 #include <deque>
 #include <mutex>
@@ -84,6 +85,7 @@ static uint16_t mail_out_lo() {
 // ARAM DMA
 // ---------------------------------------------------------------------------
 static void aram_dma() {
+    ax_join();   // the mixer reads ARAM and main memory
     uint32_t len = g_ar_cnt & 0x7FFFFFFF;
     bool to_mram = g_ar_cnt & 0x80000000u;
     // The ARAM address is not masked to the 16 MB that exists. ARInit probes for expansion
@@ -158,6 +160,7 @@ static uint64_t g_aid_started;   // when the block in flight started
 static bool g_aid_queued;        // the guest has written the address since then
 
 static void aid_start_block() {
+    ax_join();
     g_aid_cur_addr = g_aid_addr;
     g_aid_blocks_left = g_aid_ctrl & 0x7FFF;
     // The interrupt fires when a DMA starts, so the game can queue the next buffer.
@@ -202,6 +205,7 @@ static void aid_capture(const int16_t* be, uint32_t frames, bool catching_up, ui
 
 uint64_t g_aid_blocks, g_aid_unqueued, g_aid_late;   // for the [audio] line in clock_log
 static void aid_block_done() {
+    ax_join();   // the block may be the mix's output
     if (!g_aid_queued) {
         const uint64_t dur = (uint64_t)g_aid_blocks_left * 32 / 4 * TB_FREQ / ai_dma_sample_rate();
         if (now_ticks() < g_aid_started + dur / 4) {

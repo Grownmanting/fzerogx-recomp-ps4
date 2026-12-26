@@ -1761,11 +1761,24 @@ void main() {
 }
 )";
 
+// The frame is drawn at internal_scale times the GameCube's size and shrunk to the output
+// here: 1584 rows into 1080 at the default scale 3. One bilinear tap per output pixel reads
+// only the source texels nearest its centre and skips the rest, so edges kept their
+// stair-steps and thin lines shimmered. Four bilinear taps, a quarter of the pixel's
+// footprint from its centre each way, average the whole footprint instead (a box filter):
+// the extra resolution becomes anti-aliasing. Where the output is not smaller than the
+// source the taps fall within one texel and it is the plain blit again.
 static const char* kBlitFS = GCN_GLSL_VERSION R"(
 in vec2 v_uv;
 uniform sampler2D u_src;
 out vec4 o;
-void main() { o = vec4(texture(u_src, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 1.0); }
+void main() {
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec2 d = 0.25 * vec2(abs(dFdx(uv.x)), abs(dFdy(uv.y)));
+    vec3 c = texture(u_src, uv + vec2(-d.x, -d.y)).rgb + texture(u_src, uv + vec2(d.x, -d.y)).rgb +
+             texture(u_src, uv + vec2(-d.x, d.y)).rgb + texture(u_src, uv + vec2(d.x, d.y)).rgb;
+    o = vec4(0.25 * c, 1.0);
+}
 )";
 
 void render_init(int internal_scale) {

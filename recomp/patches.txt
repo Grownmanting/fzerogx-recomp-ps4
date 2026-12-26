@@ -6,3 +6,23 @@
 # instead of ~4. Neither caller uses anything it leaves behind, so it returns at once.
 # See docs/dev/boot.md, "The logo delay".
 80005E0C RET();
+
+# Catch-up steps (src/race.cpp, gcn_race_steps): the race's per-frame function (fn_1_37AA8)
+# runs one game step -- the task list at [state+0x1500], then (unless paused) the one at
+# [state+0x21F88] -- and then draws once per camera. Below 60 fps that was slow motion, one
+# step per drawn frame. After the second list's run (81837B38) the host repeats both lists
+# while the race is a whole step behind real time, so the race keeps game time and draws
+# less often. (The game's own extra-step loop just below re-runs only the second list, in a
+# mode of its own: engine flames and the camera, from the first list, fell behind the cars.)
+81837B38 { extern void gcn_race_steps(CPU*); c->lr = 0x81837B3Cu; fn_8180407C(c); gcn_race_steps(c); }
+
+# Task profiler (src/race.cpp, gcn_task_call; tuning task_profile=1): the task-list runner's
+# call of each task (fn_1_407C, its bctrl) goes through the host, which times each task by
+# its address, inclusive of what it calls.
+8180411C { extern void gcn_task_call(CPU*, uint32_t); uint32_t t_ = c->ctr; c->lr = 0x81804120u; gcn_task_call(c, t_); }
+
+# p84 (measurement): the sound system. 8001E578 is the DSP/audio interrupt's call of the
+# AX audio-frame routine (fn_80021930, about 200 times a second); 8004E814 is the sound
+# thread's update (fn_80058C94). Timed with the call-site profiler (task_profile=1).
+8001E578 { extern void gcn_site_begin(CPU*, uint32_t); extern void gcn_site_end(CPU*, uint32_t); uint32_t t_ = c->lr; gcn_site_begin(c, 0x8001E578u); c->lr = 0x8001E57Cu; call_indirect(c, t_); gcn_site_end(c, 0x8001E578u); }
+8004E814 { extern void gcn_site_begin(CPU*, uint32_t); extern void gcn_site_end(CPU*, uint32_t); gcn_site_begin(c, 0x8004E814u); c->lr = 0x8004E818u; fn_80058C94(c); gcn_site_end(c, 0x8004E814u); }

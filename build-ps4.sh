@@ -26,7 +26,8 @@ env -u CC -u CXX -u CFLAGS -u CXXFLAGS -u LDFLAGS \
     -DCMAKE_TOOLCHAIN_FILE="$GDIFFUSER_PS4/toolchain/ps4-dolphin.cmake" \
     -DGDIFFUSER_PS4_DIR="$GDIFFUSER_PS4" \
     -DGCN_HOST_BUILD_DIR="$HOST_BUILD" \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DGCN_PS4_PROF="${GCN_PS4_PROF:-OFF}"
 
 echo ">>> Building fzerogx_eboot..."
 cmake --build "$PS4_BUILD" --target fzerogx_eboot -j"$(nproc)"

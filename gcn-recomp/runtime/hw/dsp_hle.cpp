@@ -28,6 +28,7 @@ static uint16_t g_cmdlist_size;
 static bool g_upload_in_progress;
 
 void dsp_hle_reset() {
+    ax_join();
     g_ucode = UCode::ROM;
     g_boot_state = 0;
     dsp_mail_clear();
@@ -95,7 +96,7 @@ static void rom_mail(uint32_t mail) {
 static void ax_mail(uint32_t mail) {
     bool set_next = false;
     if (g_next_is_cmdlist) {
-        ax_process_cmdlist(mail & 0x7FFFFFFF, g_cmdlist_size);
+        if (!ax_submit(mail & 0x7FFFFFFF, g_cmdlist_size)) ax_process_cmdlist(mail & 0x7FFFFFFF, g_cmdlist_size);
         dsp_send_mail(DSP_YIELD, true);
     } else if (g_upload_in_progress) {
         // Following mails describe a new ucode; treat like ROM boot pairs.
@@ -117,6 +118,7 @@ static void ax_mail(uint32_t mail) {
 }
 
 void dsp_hle_mail(uint32_t mail) {
+    ax_join();
     switch (g_ucode) {
     case UCode::ROM: rom_mail(mail); break;
     case UCode::AX: ax_mail(mail); break;

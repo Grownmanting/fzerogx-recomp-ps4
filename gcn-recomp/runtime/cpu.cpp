@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <time.h>
 #include <cstring>
 #include <thread>
 #include <mutex>
@@ -739,6 +740,16 @@ void audio_ring_stats2(int* underruns, uint64_t* dropped, int* fill_ms, int* min
 #ifdef __PS4__
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage);
 #endif
+
+// This thread's CPU time in ms (-1 if the system won't say): with the wall time, how busy it is.
+#ifndef CLOCK_THREAD_CPUTIME_ID
+#define CLOCK_THREAD_CPUTIME_ID 14
+#endif
+static double thread_cpu_ms() {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return -1.0;
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
 static void clock_log() {
 #ifdef __PS4__
     static bool on = true;
@@ -761,6 +772,27 @@ static void clock_log() {
              (unsigned long long)(audio - last_audio));
 #ifdef __PS4__
     if (ps4_boot_trace) ps4_boot_trace(cbuf);
+    {
+        // The game's own thread: CPU time it used per presented frame against the frame's
+        // wall time. Near 100%: the game's code is the limit. Well below: it waits on us.
+        static double last_cpu = -1.0;
+        static uint64_t last_host_b, last_frames_b;
+        const double cpu = thread_cpu_ms();
+        const uint32_t df = frames - (uint32_t)last_frames_b;
+        if (cpu >= 0 && last_cpu >= 0 && df > 0) {
+            const double wall_ms = (double)(host - last_host_b) / 1e6 / df, cpu_f = (cpu - last_cpu) / df;
+            char bb[160];
+            snprintf(bb, sizeof(bb), "[busy] game thread: %.1f ms CPU per frame of %.1f ms (%.0f%%)", cpu_f, wall_ms,
+                     wall_ms > 0 ? cpu_f * 100.0 / wall_ms : 0.0);
+            if (ps4_boot_trace) ps4_boot_trace(bb);
+        } else if (cpu < 0 && last_cpu < -0.5) {
+            if (ps4_boot_trace) ps4_boot_trace("[busy] thread CPU time not available");
+            last_cpu = -2.0;
+        }
+        if (cpu >= 0) last_cpu = cpu;
+        last_host_b = host;
+        last_frames_b = frames;
+    }
     {
         static uint64_t lb, lu, ll, ld;
         static int lun;

@@ -24,6 +24,12 @@ endif()
 
 option(GCN_PGO_GENERATE "Desktop benchmark instrumented for a PS4 PGO profile" OFF)
 option(GCN_NO_PGO "Ignore fzerogx.profdata in a PS4 build" OFF)
+# Runtime sampling profiler (GCN_PS4_PROF=ON ./build-ps4.sh).
+option(GCN_PS4_PROF "PS4: build with the runtime's sampling profiler" OFF)
+if(GCN_PS4_PROF)
+  add_compile_definitions(GCN_PS4_PROF=1)
+  message(STATUS "Sampling profiler: on")
+endif()
 if(GCN_PGO_GENERATE AND NOT PS4)
   add_compile_options(-fprofile-instr-generate -DGCN_PS4_CODEGEN_HOST=1 -DGCN_PGO_GENERATE=1)
   add_link_options(-fprofile-instr-generate)
@@ -47,7 +53,7 @@ gcn_add_game(
        fze.story.rel fze.title.rel fze.winning.rel
   REL_RUNTIME fze.main
   REL_SYMBOLS ${CMAKE_SOURCE_DIR}/analysis/rels
-  SOURCES ${CMAKE_SOURCE_DIR}/src/race.cpp ${CMAKE_SOURCE_DIR}/src/vr_fzerogx.cpp ${CMAKE_SOURCE_DIR}/src/motion.cpp
+  SOURCES ${CMAKE_SOURCE_DIR}/src/race.cpp ${CMAKE_SOURCE_DIR}/src/vr_fzerogx.cpp ${CMAKE_SOURCE_DIR}/src/motion.cpp ${CMAKE_SOURCE_DIR}/src/ax_reverb.cpp
   ANDROID_PACKAGE com.ethannicholas.fzerogx
   VISIONOS_BUNDLE_ID com.ethannicholas.fzerogx)
 
@@ -69,6 +75,7 @@ if(PS4 AND GCN_HAVE_GAME_ISO)
     ${CMAKE_SOURCE_DIR}/src/race.cpp
     ${CMAKE_SOURCE_DIR}/src/vr_fzerogx.cpp
     ${CMAKE_SOURCE_DIR}/src/motion.cpp
+    ${CMAKE_SOURCE_DIR}/src/ax_reverb.cpp
     ${CMAKE_BINARY_DIR}/shader_keys.cpp
     ${CMAKE_SOURCE_DIR}/ps4/ps4_main.cpp
     ${CMAKE_SOURCE_DIR}/ps4/audio_ps4.cpp)

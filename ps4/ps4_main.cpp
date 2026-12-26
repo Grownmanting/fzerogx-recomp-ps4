@@ -51,6 +51,7 @@ constexpr uint32_t ORBIS_PGL_FLAGS_USE_COMPOSITE_EXT = 0x8;
 constexpr uint32_t ORBIS_PGL_FLAGS_USE_FLEXIBLE_MEMORY = 0x80;
 #include <algorithm>
 #include <chrono>
+#include <time.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -77,7 +78,11 @@ static int g_compiler_reset_every = 0;   // swapping freed nothing (the memory i
 // ("BUILD FAILED ... OUT OF MEMORY!") once ~208 programs were built, and sometimes crashed
 // instead of failing (a null read at 0x10 in the driver) while a track loaded.
 static int g_pgl_system_mb = 128, g_pgl_video_mb = 128;
-namespace gx { void shadergen_set_pixel_mediump(bool on); }   // gx/shadergen.cpp (tuning shader_precision)
+namespace gx { void shadergen_set_pixel_mediump(bool on); }
+extern "C" void gcn_race_set_catchup(int max_extra);   // src/race.cpp (tuning catchup)
+void ax_set_async(bool on);   // gcn-recomp/runtime/hw/ax.cpp (tuning dsp_async)
+void ax_reverb_set_native(bool on);   // src/ax_reverb.cpp (tuning native_reverb)
+extern "C" void gcn_race_set_task_profile(bool on);   // src/race.cpp (tuning task_profile)   // gx/shadergen.cpp (tuning shader_precision)
 
 namespace {
 constexpr int kWidth = 1920, kHeight = 1080;
@@ -130,6 +135,17 @@ uint8_t* g_piglet_base = nullptr;
 int32_t g_shacc_handle = -1;
 std::string g_shacc_path;
 bool g_shacc_goldhen = false;
+
+
+// This thread's CPU time in ms (-1 if the system won't say): with the wall time, how busy it is.
+#ifndef CLOCK_THREAD_CPUTIME_ID
+#define CLOCK_THREAD_CPUTIME_ID 14
+#endif
+double thread_cpu_ms() {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return -1.0;
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
 
 bool patch_piglet(int32_t shacc_mod) {
     OrbisKernelModule handles[256];
@@ -505,7 +521,8 @@ int main(int, char**) {
     //   coalesce=0         do not merge runs of same-state draws into one GL draw
     //   fe_frames=1        frames the game may run ahead of the graphics front end (2)
     //   tex_cache=350      decoded textures kept before the oldest are dropped
-    //   efb_copies=192     GPU-made textures (EFB copies) kept before the oldest are dropped
+    //   efb_copies=512     GPU-made textures (EFB copies) kept before the oldest are dropped
+    //                      (a dropped copy is lost: 192 lost menu textures after a long attract loop)
     //                      (650/512 filled flexible memory to 2 MB in an hour at internal scale 3;
     //                      menus then lost their car models)
     //   pace_slack_ms=20   how far game time may run ahead of real time before sleeping (0: as upstream)
@@ -516,7 +533,7 @@ int main(int, char**) {
     //                      being rewritten in place
     {
         int shader_cap = 400, release_compiler = 1, async_drawdone = 1, coalesce = 1;
-        int fe_frames = 2, tex_cache = 350, efb_copies = 192, pace_slack_ms = 20, ticks_per_edge = 6, ring_fence = 1, tex_reuse = 1, sync_lag = 1;
+        int fe_frames = 2, tex_cache = 350, efb_copies = 512, pace_slack_ms = 20, ticks_per_edge = 6, ring_fence = 1, tex_reuse = 1, sync_lag = 1;
         if (FILE* tf = fopen("/data/fzerogx/tuning.txt", "r")) {
             char line[128];
             while (fgets(line, sizeof(line), tf)) {
@@ -552,6 +569,39 @@ int main(int, char**) {
                     const bool medium = strcmp(prec, "medium") == 0;
                     gx::shadergen_set_pixel_mediump(medium);
                     if (ps4_boot_trace) ps4_boot_trace(medium ? "[tuning] shader_precision medium (pixel shaders)" : "[tuning] shader_precision high");
+                    continue;
+                }
+                int dasync;
+                if (sscanf(line, " dsp_async = %d", &dasync) == 1) {
+                    ax_set_async(dasync != 0);
+                    if (ps4_boot_trace) ps4_boot_trace(dasync ? "[tuning] dsp_async on (audio mixed on its own thread)" : "[tuning] dsp_async off");
+                    continue;
+                }
+                int nrev;
+                if (sscanf(line, " native_reverb = %d", &nrev) == 1) {
+                    ax_reverb_set_native(nrev != 0);
+                    if (ps4_boot_trace) ps4_boot_trace(nrev ? "[tuning] native_reverb on" : "[tuning] native_reverb off (recompiled reverb)");
+                    continue;
+                }
+                int tprof;
+                if (sscanf(line, " task_profile = %d", &tprof) == 1) {
+                    gcn_race_set_task_profile(tprof != 0);
+                    if (ps4_boot_trace) ps4_boot_trace(tprof ? "[tuning] task_profile on" : "[tuning] task_profile off");
+                    continue;
+                }
+                int cmax;
+                if (sscanf(line, " catchup = %d", &cmax) == 1) {
+                    gcn_race_set_catchup(cmax);
+                    char cm[64];
+                    snprintf(cm, sizeof(cm), "[tuning] catchup %d", cmax);
+                    if (ps4_boot_trace) ps4_boot_trace(cm);
+                    continue;
+                }
+                int ssample;
+                if (sscanf(line, " stack_sample = %d", &ssample) == 1) {
+                    extern bool g_stack_sample;
+                    g_stack_sample = ssample != 0;
+                    if (ps4_boot_trace) ps4_boot_trace(g_stack_sample ? "[tuning] stack_sample on" : "[tuning] stack_sample off");
                     continue;
                 }
                 int slive;
@@ -784,9 +834,13 @@ int main(int, char**) {
             }
             double secs = std::chrono::duration<double>(now - t0).count();
             if (secs >= 5.0) {
-                char msg[192];
-                snprintf(msg, sizeof(msg), "FPS: %.1f | avg_ms: wait=%.1f exec=%.1f swap=%.1f | sh=%d(%.0fms) tex=%d",
-                         frames / secs, sum_wait / frames, sum_exec / frames, sum_swap / frames, sum_sh, sum_sh_ms, sum_tex);
+                static double last_rcpu = -1.0;
+                const double rcpu = thread_cpu_ms();
+                const double rbusy = (rcpu >= 0 && last_rcpu >= 0) ? (rcpu - last_rcpu) / (secs * 10.0) : -1.0;
+                last_rcpu = rcpu;
+                char msg[224];
+                snprintf(msg, sizeof(msg), "FPS: %.1f | avg_ms: wait=%.1f exec=%.1f swap=%.1f | sh=%d(%.0fms) tex=%d | render thread busy %.0f%%",
+                         frames / secs, sum_wait / frames, sum_exec / frames, sum_swap / frames, sum_sh, sum_sh_ms, sum_tex, rbusy);
                 ps4_log(msg);
                 frames = 0; sum_wait = sum_exec = sum_swap = sum_sh_ms = 0.0; sum_sh = sum_tex = 0;
                 t0 = now;
